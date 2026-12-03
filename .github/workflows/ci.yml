@@ -17,7 +17,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        include:
+          # ubuntu-latest (26.04) has no Python 3.9 build; test 3.9 on 24.04.
+          - os: ubuntu-24.04
+            python: "3.9"
         exclude:
+          - os: ubuntu-latest
+            python: "3.9"
           # Older Pythons are not available for macOS arm64 runners; cover them on Linux.
           - os: macos-latest
             python: "3.9"

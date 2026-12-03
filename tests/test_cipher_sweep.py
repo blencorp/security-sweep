@@ -435,8 +435,8 @@ class MigrationLoopTest(unittest.TestCase):
         self.assertIn("no longer in the project", out)
 
 
-class ReviewRegressionTest(unittest.TestCase):
-    """Reproductions from the independent Codex review, 2026-12-03."""
+class ReviewARound1Test(unittest.TestCase):
+    """Reproductions from independent review A, round 1, 2026-12-03."""
 
     def _project(self, files, probe=PROBE_NODE22_NO_PQC):
         e = Env("decoy", probe)
@@ -566,11 +566,11 @@ class ReviewRegressionTest(unittest.TestCase):
         self.assertEqual([f["algorithm"] for f in scan["inventory"]], ["HMAC-SHA-3"])
 
 
-class ReviewRound2Test(unittest.TestCase):
-    """Variants from the second Codex review, 2026-12-03."""
+class ReviewARound2Test(unittest.TestCase):
+    """Variants from independent review A, round 2, 2026-12-03."""
 
-    _project = ReviewRegressionTest._project
-    _approve_first = ReviewRegressionTest._approve_first
+    _project = ReviewARound1Test._project
+    _approve_first = ReviewARound1Test._approve_first
 
     def test_restore_never_uses_a_planted_temp_file(self):
         e = self._project({"a.js": "crypto.createHash('sha1');\n"})
@@ -662,11 +662,11 @@ class ReviewRound2Test(unittest.TestCase):
         self.assertEqual([f["algorithm"] for f in hmac["inventory"]], ["HMAC-SHA-3"])
 
 
-class ReviewRound3Test(unittest.TestCase):
-    """Variants from the third Codex review, 2026-12-03."""
+class ReviewARound3Test(unittest.TestCase):
+    """Variants from independent review A, round 3, 2026-12-03."""
 
-    _project = ReviewRegressionTest._project
-    _approve_first = ReviewRegressionTest._approve_first
+    _project = ReviewARound1Test._project
+    _approve_first = ReviewARound1Test._approve_first
 
     def test_check_never_prints_key_material_added_after_planning(self):
         e = self._project({"a.js": "crypto.createHash('sha1');\n"})
@@ -738,11 +738,11 @@ class ReviewRound3Test(unittest.TestCase):
                          [("b.js", "ECDSA"), ("b.js", "ECDSA"), ("b.js", "RSA")])
 
 
-class ReviewRound4Test(unittest.TestCase):
-    """Variants from the fourth Codex review, 2026-12-03."""
+class ReviewARound4Test(unittest.TestCase):
+    """Variants from independent review A, round 4, 2026-12-03."""
 
-    _project = ReviewRegressionTest._project
-    _approve_first = ReviewRegressionTest._approve_first
+    _project = ReviewARound1Test._project
+    _approve_first = ReviewARound1Test._approve_first
     SECRET = "U1lOVEhFVElDX1NFQ1JFVF9LRVlfQlFURVNfMDAwMDA"
 
     def _assert_not_stored(self, e):
@@ -801,11 +801,11 @@ class ReviewRound4Test(unittest.TestCase):
             self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], want, repl)
 
 
-class AntigravityReviewTest(unittest.TestCase):
-    """Findings from the independent Antigravity review, 2026-12-03."""
+class ReviewBRound1Test(unittest.TestCase):
+    """Findings from independent review B, round 1, 2026-12-03."""
 
-    _project = ReviewRegressionTest._project
-    _approve_first = ReviewRegressionTest._approve_first
+    _project = ReviewARound1Test._project
+    _approve_first = ReviewARound1Test._approve_first
 
     def _search(self, files, term):
         e = self._project(files)
@@ -932,11 +932,11 @@ class AntigravityReviewTest(unittest.TestCase):
         self.assertEqual(f["class"], "disallowed")
 
 
-class AntigravityRound2Test(unittest.TestCase):
-    """Findings from the second Antigravity review, 2026-12-03."""
+class ReviewBRound2Test(unittest.TestCase):
+    """Findings from independent review B, round 2, 2026-12-03."""
 
-    _project = ReviewRegressionTest._project
-    _approve_first = ReviewRegressionTest._approve_first
+    _project = ReviewARound1Test._project
+    _approve_first = ReviewARound1Test._approve_first
 
     def test_two_migrations_in_one_file_both_stay_migrated(self):
         e = self._project({"lib/a.php": "<?php\n$a = md5($x);\n$b = hash_hmac('sha1', $x, $k);\n"})
@@ -971,7 +971,7 @@ class AntigravityRound2Test(unittest.TestCase):
         self.assertEqual(e2.json("check", fid, "--repo", e2.repo, "--tests", "pass")[1]["status"], "file_deleted")
 
     def test_facet_precision(self):
-        S = AntigravityReviewTest._search
+        S = ReviewBRound1Test._search
         self.assertEqual(S(self, {"a.js": "jwt.sign(p, k, { algorithm: 'ES256K' });\n"}, "P-256")["findings"], [])
         self.assertTrue(S(self, {"a.js": "jwt.sign(p, k, { algorithm: 'ES256K' });\n"}, "secp256k1")["findings"])
         self.assertEqual(S(self, {"a.js": "crypto.createCipheriv('aes-128-cbc', k, iv);\n"}, "AES-256-GCM")["inventory"], [])
@@ -1009,10 +1009,10 @@ class AntigravityRound2Test(unittest.TestCase):
         self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
 
 
-class AntigravityRound3Test(unittest.TestCase):
-    """Nits from the third Antigravity review, 2026-12-03."""
+class ReviewBRound3Test(unittest.TestCase):
+    """Nits from independent review B, round 3, 2026-12-03."""
 
-    _project = ReviewRegressionTest._project
+    _project = ReviewARound1Test._project
 
     def test_an_expression_starting_with_a_literal_is_dynamic(self):
         hits, _ = patterns.scan_text("crypto.createHash('sha256'.replace('256', '1'));\n", "js")
@@ -1021,16 +1021,16 @@ class AntigravityRound3Test(unittest.TestCase):
         self.assertEqual([h[2] for h in hits], ["dynamic"])
 
     def test_ml_dsa_parameter_sets_are_searchable(self):
-        out = AntigravityReviewTest._search(self, {"a.js": "crypto.generateKeyPairSync('ml-dsa-65');\n"}, "ML-DSA-44")
+        out = ReviewBRound1Test._search(self, {"a.js": "crypto.generateKeyPairSync('ml-dsa-65');\n"}, "ML-DSA-44")
         self.assertEqual(out["inventory"], [])
-        out = AntigravityReviewTest._search(self, {"a.js": "crypto.generateKeyPairSync('ml-dsa-65');\n"}, "ML-DSA-65")
+        out = ReviewBRound1Test._search(self, {"a.js": "crypto.generateKeyPairSync('ml-dsa-65');\n"}, "ML-DSA-65")
         self.assertEqual(len(out["inventory"]), 1)
 
 
 class WorkflowOrderTest(unittest.TestCase):
     """Plans approved before either is applied, and the loop inside git."""
 
-    _project = ReviewRegressionTest._project
+    _project = ReviewARound1Test._project
 
     def test_two_plans_approved_up_front_in_different_files(self):
         e = self._project({"a.js": "crypto.createHash('sha1');\n", "b.js": "crypto.createHash('md5');\n"})
@@ -1164,7 +1164,7 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(runtimes.match("node", decl, {"version": "20.1.0", "local": False, "command": "c"}), "probed")
 
 
-class SecondReviewRegressionTest(unittest.TestCase):
+class CodeReviewTest(unittest.TestCase):
     def _project(self, files):
         e = Env("decoy")
         self.addCleanup(e.close)
