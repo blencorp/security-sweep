@@ -1,0 +1,411 @@
+"""cipher-sweep scan: inventory the cryptography a project uses.
+
+Sources: JavaScript/TypeScript and PHP code, web server TLS configuration,
+PEM/SSH key and certificate files, and cryptography libraries in lockfiles. Every
+recognised primitive is recorded, approved ones included, so that when a new
+weakness is disclosed the team can ask "where do we use X". The result is
+INCOMPLETE when something could not be classified or was not scanned."""
+
+import datetime
+import fnmatch
+import os
+import time
+
+from . import __version__, configs, facets, keys, lockfiles, patterns, rules, runtimes, snapshot
+
+MAX_BYTES = 2 * 1024 * 1024
+
+NOT_SCANNED = {
+    ".py": "Python", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".rb": "Ruby", ".cs": "C#",
+    ".rs": "Rust", ".swift": "Swift", ".c": "C/C++", ".h": "C/C++", ".cc": "C/C++", ".cpp": "C/C++",
+    ".hpp": "C/C++", ".scala": "Scala", ".ex": "Elixir", ".exs": "Elixir", ".dart": "Dart",
+    ".m": "Objective-C", ".pl": "Perl", ".lua": "Lua", ".sh": "shell", ".bash": "shell", ".ps1": "PowerShell",
+}
+
+BLIND_SPOTS = (
+    "Cryptography inside dependencies, the runtime, managed services, load balancers, CDNs or a TLS proxy in front of the app "
+    "is not visible in this repository. Dependencies are listed as context only.",
+    "Patterns find the common APIs; cryptography reached through other wrappers is not seen. Zero findings never means "
+    "the project has no quantum-vulnerable cryptography.",
+)
+
+
+def _now():
+    fixed = os.environ.get("CIPHER_SWEEP_NOW")
+    if fixed:
+        return fixed
+    return datetime.datetime.fromtimestamp(time.time(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read(path):
+    try:
+        if os.path.getsize(path) > MAX_BYTES:
+            return None, "larger than 2 MB"
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return None, str(e)
+    if b"\0" in data[:8192]:
+        return None, "binary"
+    return data.decode("utf-8", "replace"), None
+
+
+def classify(algo, usage=None):
+    """-> (class, status, ref) for a rule name, 'dynamic' or 'unrecognized:x'.
+    A rule may classify a use differently, e.g. TDEA decryption is legacy use."""
+    if algo == "dynamic":
+        return "review", "Algorithm chosen at run time (a variable); the inventory cannot classify it", None
+    if algo.startswith("unrecognized:"):
+        return "review", "Unrecognized algorithm name '%s'" % algo.split(":", 1)[1], None
+    r = rules.algo(algo)
+    if not r:
+        return "review", "No rule for %s" % algo, None
+    if usage and isinstance(r.get(usage), dict):
+        return r[usage]["class"], r[usage]["status"], r["ref"]
+    return r["class"], r["status"], r["ref"]
+
+
+def _finding(rel, line, source, pid, algo, usage, evidence, token=None, **extra):
+    cls, status, ref = classify(algo, usage)
+    f = {"file": rel, "line": line, "source": source, "pattern": pid, "algorithm": algo, "usage": usage,
+         "class": cls, "status": status, "ref": ref, "evidence": evidence, "token": token,
+         "key": "|".join((pid, rel, algo, evidence))}
+    if cls in ("quantum-vulnerable",) or (cls == "review" and usage in ("signature", "key-establishment", "undetermined")
+                                          and algo == "UNKNOWN-PUBLIC-KEY"):
+        f["deadlines"] = rules.deadlines(usage)
+    elif usage == "protocol" and cls == "not-tls13":
+        f["deadlines"] = rules.deadlines("protocol")
+    f.update(extra)
+    if algo == "TLS<1.3" and "tlsv1.3" in (token or "").lower():
+        f["note"] = ("TLS 1.3 is already enabled. The quoted federal requirement is to support TLS 1.3; turning the older "
+                     "versions off is a separate compatibility choice")
+    f["facets"] = facets.of_finding(f)
+    return f
+
+
+def _key_findings(rel, items):
+    out = []
+    for it in items:
+        k = it["kind"]
+        if k == "private-key":
+            t = it["key_type"]
+            algo = {"RSA": "RSA", "EC": "EC", "DSA": "DSA"}.get(t, "UNKNOWN-PUBLIC-KEY")
+            f = _finding(rel, it["line"], "private-key", "pem-private-key", algo, "undetermined",
+                         "%s (contents not read)" % it["label"], t, note="Private key committed to the repository")
+            if algo == "UNKNOWN-PUBLIC-KEY":
+                f["status"] = "Private key file; its contents are not read, so its type is unknown"
+            out.append(f)
+        elif k in ("certificate", "public-key", "ssh-public-key"):
+            key = it["key"]
+            algo, usage = key["algo"], key["usage"]
+            if k == "certificate" and algo == "EC":
+                algo, usage = "ECDSA", "signature"
+            if k == "certificate" and algo == "RSA":
+                usage = "signature"
+            desc = [algo]
+            if key.get("bits"):
+                desc.append("%d-bit" % key["bits"])
+            if key.get("curve"):
+                desc.append(key["curve"])
+            extra = {k2: key[k2] for k2 in ("bits", "curve", "type") if key.get(k2)}
+            if k == "certificate":
+                extra["not_after"] = it.get("not_after")
+                extra["signed_with"] = "%s%s" % (it["sig_algo"], ("-" + it["sig_hash"]) if it.get("sig_hash") else "")
+                extra["sig_algo"] = it["sig_algo"]
+                if it.get("sig_hash"):
+                    extra["sig_hash"] = it["sig_hash"]
+                desc.append("signed with " + extra["signed_with"])
+                if it.get("not_after"):
+                    desc.append("expires " + it["not_after"])
+            label = {"certificate": "CERTIFICATE", "public-key": "PUBLIC KEY", "ssh-public-key": "SSH public key"}[k]
+            f = _finding(rel, it["line"], k, "pem-" + k, algo, usage, "%s (%s)" % (label, ", ".join(desc)),
+                         key.get("curve") or key.get("type") or key["algo"], **extra)
+            na = extra.get("not_after") or ""
+            if f["class"] == "quantum-vulnerable" and na[:4].isdigit():
+                if int(na[:4]) > 2035:
+                    f["note"] = "Valid until %s, after NIST disallows quantum-vulnerable signatures (after 2035, IR 8547 Table 2)" % na
+                elif int(na[:4]) > 2030:
+                    f["note"] = "Valid until %s, after NIST deprecates quantum-vulnerable signatures (after 2030, IR 8547 Table 2)" % na
+            out.append(f)
+            if k == "certificate" and it.get("sig_hash") in ("SHA-1", "MD5", "SHA-224"):
+                out.append(_finding(rel, it["line"], k, "cert-signature-hash", it["sig_hash"], "signature",
+                                    "CERTIFICATE signed with %s-%s" % (it["sig_algo"], it["sig_hash"]), it["sig_hash"]))
+        elif k == "unparsed-pem":
+            out.append(_finding(rel, it["line"], "pem", "pem-unparsed", "unrecognized:" + it["label"], "undetermined",
+                                "%s (could not be parsed)" % it["label"]))
+    return out
+
+
+def _dependencies(repo, files, exclude=()):
+    """Lockfiles among the project's own files: git-ignored directories
+    (vendor/, web/core/ in a Composer-built Drupal site) are not the team's
+    project, the same rule the code scan uses."""
+    pkgs = rules.load()["packages"]
+    own = set(files)
+    locks, not_checked = lockfiles.discover(repo)
+    locks = [lk for lk in locks if lk["path"] in own and not excluded(lk["path"], exclude)]
+    not_checked = [nc for nc in not_checked if nc["path"] in own and not excluded(nc["path"], exclude)]
+    deps, problems = [], []
+    for lk in locks:
+        table = pkgs["composer"] if lk["manager"] == "composer" else pkgs["npm"]
+        manifest = None
+        if lk["manifest"]:
+            try:
+                manifest = lockfiles.read_json(os.path.join(repo, lk["manifest"]))
+            except (ValueError, OSError):
+                manifest = None
+        try:
+            with open(os.path.join(repo, lk["path"]), "rb") as f:
+                entries = lockfiles.parse(lk["manager"], f.read(), manifest)
+        except (lockfiles.LockfileError, OSError) as e:
+            problems.append("%s: %s" % (lk["path"], e))
+            continue
+        seen = set()
+        for e in entries:
+            if e["name"] in table and (e["name"], e["version"]) not in seen:
+                seen.add((e["name"], e["version"]))
+                deps.append({"name": e["name"], "version": e["version"], "lockfile": lk["path"],
+                             "direct": e["direct"], "dev": e["dev"], "provides": table[e["name"]]})
+    for nc in not_checked:
+        problems.append("%s: no lockfile, so the cryptography libraries it pulls in are unknown" % nc["path"])
+    deps.sort(key=lambda d: (d["lockfile"], not d["direct"], d["name"]))
+    return deps, problems
+
+
+def excluded(rel, patterns_):
+    return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p.rstrip("/") + "/*") for p in patterns_)
+
+
+def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
+    all_files = snapshot.project_files(repo)
+    files = [f for f in all_files if not excluded(f, exclude)]
+    n_excluded = len(all_files) - len(files)
+    findings, incomplete, warnings = [], [], []
+    scanned = {"js": 0, "php": 0, "config": 0, "keys": 0}
+    not_scanned, skipped = {}, []
+    for rel in files:
+        path = os.path.join(repo, rel)
+        low = rel.lower()
+        if os.path.islink(path):
+            if patterns.lang_of(rel) or configs.is_config(rel) or low.endswith((".pem", ".crt", ".cer", ".key", ".pub")):
+                skipped.append({"path": rel, "reason": "symlink, not followed"})
+            continue
+        if not os.path.isfile(path):
+            continue
+        ext = os.path.splitext(low)[1]
+        if low.endswith(keys.BINARY_STORES):
+            skipped.append({"path": rel, "reason": "binary key store, not inspected"})
+            continue
+        if ext in NOT_SCANNED:
+            not_scanned[NOT_SCANNED[ext]] = not_scanned.get(NOT_SCANNED[ext], 0) + 1
+            continue
+        if low.endswith(".min.js"):
+            skipped.append({"path": rel, "reason": "minified bundle, not scanned"})
+            continue
+        lang = patterns.lang_of(rel)
+        is_conf = configs.is_config(rel)
+        is_caddy = os.path.basename(low) == "caddyfile"
+        might_key = ext in (".pem", ".crt", ".cer", ".key", ".pub", ".cert", ".csr") or lang or is_conf or \
+            os.path.basename(low) in ("authorized_keys", "authorized_keys2")
+        if not (lang or is_conf or is_caddy or might_key or ext in ("", ".txt", ".env", ".yml", ".yaml", ".json")):
+            continue
+        text, err = _read(path)
+        if text is None:
+            if lang or is_conf or is_caddy or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
+                skipped.append({"path": rel, "reason": "binary content, not scanned" if err == "binary" else err})
+            continue
+        if lang:
+            scanned[lang] += 1
+            hits, warning = patterns.scan_text(text, lang)
+            if warning:
+                warnings.append("%s: %s" % (rel, warning))
+            for pid, line, algo, usage, ev, tok in hits:
+                findings.append(_finding(rel, line, lang, pid, algo, usage, ev, tok))
+        if is_conf or is_caddy:
+            scanned["config"] += 1
+            hits = configs.scan_caddy(text) if is_caddy else configs.scan_text(text)
+            for pid, line, algo, usage, ev, tok in hits:
+                findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+        if "-----BEGIN " in text or ext == ".pub" or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
+            items = keys.scan_text(text)
+            if items:
+                scanned["keys"] += 1
+                findings.extend(_key_findings(rel, items))
+
+    deps, dep_problems = _dependencies(repo, files, exclude)
+    decl = runtimes.declared(repo, files)
+    probes = runtimes.probe(node_cmd, php_cmd, openssl_cmd)
+
+    dynamic = [f for f in findings if f["algorithm"] == "dynamic"]
+    if dynamic:
+        incomplete.append("%d call(s) choose the algorithm at run time and could not be classified" % len(dynamic))
+    keyless = [f for f in findings if f["algorithm"] == "UNKNOWN-PUBLIC-KEY" and f["source"] != "private-key"]
+    if keyless:
+        incomplete.append("%d public-key operation(s) whose key type is set elsewhere could not be classified" % len(keyless))
+    unread = [f for f in findings if f["algorithm"] == "UNKNOWN-PUBLIC-KEY" and f["source"] == "private-key"]
+    if unread:
+        incomplete.append("%d private key file(s) of unknown type (contents are never read)" % len(unread))
+    unknown = [f for f in findings if f["algorithm"].startswith("unrecognized:")]
+    if unknown:
+        incomplete.append("%d use(s) name an algorithm or file format this tool does not recognise: %s" % (
+            len(unknown), ", ".join(sorted({f["algorithm"].split(":", 1)[1] for f in unknown}))))
+    for lang_name, n in sorted(not_scanned.items()):
+        incomplete.append("%d %s file(s) not scanned (language not supported)" % (n, lang_name))
+    for s in skipped:
+        incomplete.append("%s: %s" % (s["path"], s["reason"]))
+    incomplete.extend(dep_problems)
+    incomplete.extend(warnings)
+
+    findings.sort(key=lambda f: (rules.CLASS_ORDER.get(f["class"], 99), f["file"], f["line"], f["pattern"]))
+    attention = [f for f in findings if rules.needs_attention(f["class"])]
+    inventory = [f for f in findings if not rules.needs_attention(f["class"])]
+    for i, f in enumerate(attention, 1):
+        f["id"] = "F%d" % i
+    for i, f in enumerate(inventory, 1):
+        f["id"] = "I%d" % i
+
+    return {
+        "tool": "cipher-sweep", "version": __version__, "repo": repo, "generated_at": _now(),
+        "status": "INCOMPLETE" if incomplete else "COMPLETE", "incomplete": incomplete,
+        "coverage": {"scanned": scanned, "not_scanned": not_scanned, "skipped": skipped, "excluded": list(exclude)},
+        "findings": attention, "inventory": inventory, "dependencies": deps,
+        "runtimes": {"declared": decl, "probes": probes},
+        "blind_spots": list(BLIND_SPOTS) + (["%d file(s) skipped at your request (--exclude %s)" % (n_excluded, " ".join(exclude))]
+                                            if n_excluded else []),
+        "sources": rules.load()["sources"],
+    }
+
+
+def rescan_files(repo, rels, with_warnings=False):
+    """Findings (attention and inventory) in just these files, for check.
+    With with_warnings, also returns why a file could not be fully read."""
+    out, warnings = [], []
+    for rel in rels:
+        path = os.path.join(repo, rel)
+        if not os.path.isfile(path):
+            continue
+        text, err = _read(path)
+        if text is None:
+            warnings.append("%s: %s" % (rel, err))
+            continue
+        lang = patterns.lang_of(rel)
+        if lang:
+            hits, warning = patterns.scan_text(text, lang)
+            if warning:
+                warnings.append("%s: %s" % (rel, warning))
+            for pid, line, algo, usage, ev, tok in hits:
+                out.append(_finding(rel, line, lang, pid, algo, usage, ev, tok))
+        if configs.is_config(rel) and os.path.basename(rel.lower()) != "caddyfile":
+            for pid, line, algo, usage, ev, tok in configs.scan_text(text):
+                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+        if os.path.basename(rel.lower()) == "caddyfile":
+            for pid, line, algo, usage, ev, tok in configs.scan_caddy(text):
+                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+        low = rel.lower()
+        if "-----BEGIN " in text or low.endswith(".pub") or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
+            out.extend(_key_findings(rel, keys.scan_text(text)))
+    return (out, warnings) if with_warnings else out
+
+
+ALIASES = {
+    "ECDSA": {"ECDSA", "EC"}, "ECDH": {"ECDH", "EC"}, "EC": {"EC", "ECDSA", "ECDH"}, "ECC": {"EC", "ECDSA", "ECDH", "EdDSA"},
+    "SHA1": {"SHA-1", "HMAC-SHA-1"}, "SHA-1": {"SHA-1", "HMAC-SHA-1"}, "SHA224": {"SHA-224", "HMAC-SHA-224"},
+    "MD5": {"MD5", "HMAC-MD5"}, "3DES": {"TDEA"}, "TRIPLEDES": {"TDEA"}, "TRIPLE-DES": {"TDEA"}, "X25519": {"ECDH"},
+    "X448": {"ECDH"}, "ED25519": {"EdDSA"}, "ED448": {"EdDSA"}, "EDDSA": {"EdDSA"}, "TLS": {"TLS<1.3", "TLS1.3"},
+    "KYBER": {"ML-KEM", "HYBRID-KEM"}, "ML-KEM": {"ML-KEM", "HYBRID-KEM"}, "DILITHIUM": {"ML-DSA"},
+    "SPHINCS+": {"SLH-DSA"},
+    "DIFFIE-HELLMAN": {"DH", "ECDH"}, "PQC": {"ML-KEM", "ML-DSA", "SLH-DSA", "HYBRID-KEM"},
+}
+
+
+def _canonical(term):
+    """Rule names a term can mean, from the same normalisers the scanner uses."""
+    up = term.upper()
+    out = set(ALIASES.get(up, ()))
+    if up == "HMAC":  # every HMAC rule, so a new one can never be missed
+        out |= {a for a in rules.load()["algorithms"] if a.startswith("HMAC-")}
+    out |= {a for a in rules.load()["algorithms"] if a.upper() == up}
+    for fn in (rules.hash_algo, rules.cipher_algo, rules.group_algo):
+        a = fn(term)
+        if a:
+            out.add(a)
+    for fn in (rules.keytype, rules.jwt_alg, rules.webcrypto):
+        a = fn(term)[0]
+        if a:
+            out.add(a)
+    return out
+
+
+_BROAD = {"SHA-2", "SHA-3", "ECDH", "EC", "ECDSA", "EdDSA", "HYBRID-KEM", "ML-KEM", "AES", "RSA", "HMAC-SHA-2", "HMAC-SHA-3"}
+_CURVE_FACETS = set(facets.CURVES.values())
+
+
+def _dimension(x):
+    """Which parameter a facet sets, so a term naming one value (AES-256, GCM,
+    P-256) does not match a use that sets a different value."""
+    if x in _CURVE_FACETS:
+        return "curve"
+    if x.startswith("AES-"):
+        return "aes-size"
+    if x.lower() in facets.MODES:
+        return "mode"
+    if x.startswith(("ML-KEM-", "ML-DSA-")):
+        return "pq-params"
+    if x.startswith("TLS1.") or x in ("SSLv2", "SSLv3"):
+        return "tls"
+    return None
+
+
+def _term_facets(term):
+    """The specific facets a term names. Families a term only implies (SHA-2
+    for SHA-256, ECDH for X25519) are dropped unless the term is that family;
+    a finding must carry all that remain."""
+    tf = facets.of_term(term)
+    if term.strip().upper().startswith("HMAC"):
+        tf = {x for x in tf if x.startswith("HMAC")}
+    specific = {x for x in tf if x not in _BROAD}
+    if specific:
+        return specific
+    return {x for x in tf if x.upper().replace("-", "") == term.strip().upper().replace("-", "")} or tf
+
+
+def select(result, terms):
+    """Filter findings and inventory by algorithm, parameter, protocol version
+    or class names. Terms that mean nothing to the scanner are reported, so a
+    typo or an unknown name is never read as "not used"."""
+    if not terms:
+        return result
+    classes = set(rules.load()["classes"])
+    everything = result["findings"] + result["inventory"]
+    keep_ids, unknown, absent = set(), [], []
+    for t in terms:
+        canon = _canonical(t)
+        is_class = t.lower() in classes
+        tf = _term_facets(t)
+        dims = {_dimension(x) for x in tf} - {None}
+
+        def match(f):
+            ff = set(f.get("facets") or facets.of_finding(f))
+            if is_class and f["class"] == t.lower():
+                return True
+            if tf and tf <= ff:
+                return True
+            if f["algorithm"] in canon:
+                # A parameter narrows a rule: P-256 must not list X25519 uses,
+                # AES-256-GCM must not list aes-128-cbc. A use whose code does
+                # not show that parameter still matches.
+                return not any(_dimension(x) == dim for x in ff for dim in dims)
+            return False
+
+        hits = [f for f in everything if match(f)]
+        keep_ids |= {f["id"] for f in hits}
+        if not hits:
+            known = is_class or canon or tf
+            (absent if known else unknown).append(t)
+    out = dict(result)
+    out["findings"] = [f for f in result["findings"] if f["id"] in keep_ids]
+    out["inventory"] = [f for f in result["inventory"] if f["id"] in keep_ids]
+    out["filter"] = list(terms)
+    out["filter_absent"] = absent
+    out["filter_unknown"] = unknown
+    return out

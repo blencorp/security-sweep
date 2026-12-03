@@ -6,7 +6,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- **cipher-sweep 0.1.0**, a second skill in `skills/cipher-sweep/`. It inventories cryptography in JavaScript/TypeScript and PHP code, nginx, Apache and Caddy TLS settings, PEM and SSH certificates and keys, and cryptography libraries in lockfiles, and classifies each finding against NIST IR 8547 (final), SP 800-131A Rev. 3 (draft, labelled as such) and EO 14412, citing the source. It then migrates chosen findings one approved change at a time with `plan --fix`, `check` and `revert`. Post-quantum targets are blocked unless the declared runtime was probed and supports them. No network use.
+- cipher-sweep had several rounds of independent adversarial review before release; every reproduced issue has a regression test in `tests/test_cipher_sweep.py`.
+- README: screenshots of real output for both skills, a workflow diagram and a summary of each skill. `docs/images/render.py` regenerates the screenshots offline from the test fixtures.
 - `socket.yml` excludes the intentionally vulnerable sample projects in `tests/fixtures/` from Socket scans, and `tests/fixtures/README.md` explains why.
+
+### Fixed
+
+- security-sweep: a lockfile that is not valid UTF-8, or a `yarn.lock` that is a dangling symlink, is now reported as a lockfile problem (INCOMPLETE) instead of stopping the scan. A `package.json` or `composer.json` whose top level or `require` is not an object no longer crashes manifest discovery.
 
 ## [1.0.0] - 2026-10-22
 

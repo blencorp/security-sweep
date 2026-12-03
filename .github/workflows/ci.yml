@@ -17,7 +17,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        include:
+          # ubuntu-latest (26.04) has no Python 3.9 build; test 3.9 on 24.04.
+          - os: ubuntu-24.04
+            python: "3.9"
         exclude:
+          - os: ubuntu-latest
+            python: "3.9"
           # Older Pythons are not available for macOS arm64 runners; cover them on Linux.
           - os: macos-latest
             python: "3.9"
@@ -51,5 +57,14 @@ jobs:
           grep -q '^name: security-sweep$' "$f"
           grep -q '^description: ' "$f"
           test "$(wc -l < "$f")" -le 120
+      - name: cipher-sweep SKILL.md has frontmatter and stays short
+        run: |
+          f=skills/cipher-sweep/SKILL.md
+          head -1 "$f" | grep -qx -- '---'
+          grep -q '^name: cipher-sweep$' "$f"
+          grep -q '^description: ' "$f"
+          test "$(wc -l < "$f")" -le 120
+      - name: cipher-sweep rules.json is valid
+        run: python -c "import json; d=json.load(open('skills/cipher-sweep/rules.json')); assert d['algorithms'] and d['sources']"
       - name: tools.lock.json is valid
         run: python -c "import json; d=json.load(open('skills/security-sweep/tools.lock.json')); assert d['osv-scanner']['platforms']"
