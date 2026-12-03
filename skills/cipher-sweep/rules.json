@@ -1,0 +1,480 @@
+{
+  "version": 1,
+  "about": "Classification of cryptographic algorithms for cipher-sweep. Every status below quotes or paraphrases a cited source; see references/sources.md for the quoted text. Nothing here is an obligation for a particular system: EO 14412 deadlines bind federal high value assets and high impact systems.",
+  "sources": {
+    "IR8547": {
+      "title": "NIST IR 8547, Transition to Post-Quantum Cryptography Standards",
+      "status": "final",
+      "date": "2026-10-27",
+      "url": "https://doi.org/10.6028/NIST.IR.8547"
+    },
+    "SP800-131Ar3-ipd": {
+      "title": "NIST SP 800-131A Rev. 3 (Initial Public Draft), Transitioning the Use of Cryptographic Algorithms and Key Lengths",
+      "status": "draft",
+      "date": "2024-10-21",
+      "url": "https://csrc.nist.gov/pubs/sp/800/131/a/r3/ipd"
+    },
+    "FIPS203": {
+      "title": "FIPS 203, Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)",
+      "status": "final",
+      "date": "2024-08-13",
+      "url": "https://csrc.nist.gov/pubs/fips/203/final"
+    },
+    "FIPS204": {
+      "title": "FIPS 204, Module-Lattice-Based Digital Signature Standard (ML-DSA)",
+      "status": "final",
+      "date": "2024-08-13",
+      "url": "https://csrc.nist.gov/pubs/fips/204/final"
+    },
+    "FIPS205": {
+      "title": "FIPS 205, Stateless Hash-Based Digital Signature Standard (SLH-DSA)",
+      "status": "final",
+      "date": "2024-08-13",
+      "url": "https://csrc.nist.gov/pubs/fips/205/final"
+    },
+    "EO14412": {
+      "title": "Executive Order 14412, Securing the Nation Against Advanced Cryptographic Attacks",
+      "status": "final",
+      "date": "2026-06-22",
+      "url": "https://www.govinfo.gov/content/pkg/DCPD-202600417/html/DCPD-202600417.htm"
+    },
+    "JOINT-2026-12-02": {
+      "title": "ONCD/NSA/CISA Joint Statement on Recent Advances in Cryptographic and Cybersecurity Capabilities",
+      "status": "final",
+      "date": "2026-12-02",
+      "url": "https://www.cisa.gov/news-events/news/joint-statement-recent-advances-cryptographic-and-cybersecurity-capabilities"
+    }
+  },
+  "deadlines": {
+    "key-establishment": {
+      "federal": "Federal high value assets and high impact systems (excluding National Security Systems): PQC for key establishment by Dec 31, 2030 (EO 14412 Sec. 4(b)(1))",
+      "nist": "NIST: quantum-vulnerable key establishment deprecated after 2030, disallowed after 2035 (IR 8547 Table 4)"
+    },
+    "signature": {
+      "federal": "Federal high value assets and high impact systems (excluding National Security Systems): PQC for digital signatures by Dec 31, 2031 (EO 14412 Sec. 4(b)(1))",
+      "nist": "NIST: quantum-vulnerable signatures deprecated after 2030, disallowed after 2035 (IR 8547 Table 2)"
+    },
+    "protocol": {
+      "federal": "Federal agencies must support TLS 1.3 no later than Jan 2, 2030 (OMB M-26-15, as cited in IR 8547 Sec. 4.2)",
+      "nist": "IR 8547 Sec. 4.2: TLS 1.3 is the near-term path to quantum-resistant key establishment, including hybrid ML-KEM key exchange"
+    }
+  },
+  "classes": {
+    "quantum-vulnerable": "Public-key cryptography that a cryptanalytically relevant quantum computer breaks",
+    "deprecated": "NIST says it may still be used, with risk the user must accept",
+    "disallowed": "NIST says it must not be used for applying protection",
+    "not-approved": "Not listed as NIST-approved in IR 8547 (EO 14412 Sec. 6(b)(3) names 'non-FIPS approved algorithms' as a cryptographic vulnerability for contractor disclosure programs)",
+    "review": "No NIST status could be cited for this exact use; a person must judge it",
+    "not-tls13": "TLS below 1.3",
+    "approved": "NIST-approved, not quantum-vulnerable",
+    "post-quantum": "NIST-approved post-quantum algorithm",
+    "hybrid": "PQC/classical hybrid key establishment",
+    "legacy-use": "Allowed only to process data protected earlier (for example decrypting old ciphertext); not for new protection"
+  },
+  "algorithms": {
+    "RSA": {
+      "class": "quantum-vulnerable",
+      "usages": [
+        "signature",
+        "key-establishment"
+      ],
+      "status": "At >= 112 bits of classical security strength: deprecated after 2030, disallowed after 2035",
+      "ref": "IR8547 Tables 2 and 4"
+    },
+    "ECDSA": {
+      "class": "quantum-vulnerable",
+      "usages": [
+        "signature"
+      ],
+      "status": "At >= 112 bits of classical security strength: deprecated after 2030, disallowed after 2035",
+      "ref": "IR8547 Table 2"
+    },
+    "EdDSA": {
+      "class": "quantum-vulnerable",
+      "usages": [
+        "signature"
+      ],
+      "status": "At >= 128 bits of classical security strength: deprecated after 2030, disallowed after 2035",
+      "ref": "IR8547 Table 2"
+    },
+    "EC": {
+      "class": "quantum-vulnerable",
+      "usages": [
+        "signature",
+        "key-establishment"
+      ],
+      "status": "ECDSA and elliptic-curve DH at >= 112 bits of classical security strength: deprecated after 2030, disallowed after 2035",
+      "ref": "IR8547 Tables 2 and 4"
+    },
+    "ECDH": {
+      "class": "quantum-vulnerable",
+      "usages": [
+        "key-establishment"
+      ],
+      "status": "Elliptic Curve DH and MQV at >= 112 bits of classical security strength: deprecated after 2030, disallowed after 2035",
+      "ref": "IR8547 Table 4"
+    },
+    "DH": {
+      "class": "quantum-vulnerable",
+      "usages": [
+        "key-establishment"
+      ],
+      "status": "Finite Field DH and MQV at >= 112 bits of classical security strength: deprecated after 2030, disallowed after 2035",
+      "ref": "IR8547 Table 4"
+    },
+    "DSA": {
+      "class": "disallowed",
+      "usages": [
+        "signature"
+      ],
+      "status": "DSA signature generation is disallowed; verification allowed for legacy use (draft)",
+      "ref": "SP800-131Ar3-ipd Sec. 3"
+    },
+    "ML-KEM": {
+      "class": "post-quantum",
+      "usages": [
+        "key-establishment"
+      ],
+      "status": "Approved; IR 8547 recommends ML-KEM-768 as the default parameter set",
+      "ref": "FIPS203; IR8547 Table 5"
+    },
+    "ML-DSA": {
+      "class": "post-quantum",
+      "usages": [
+        "signature"
+      ],
+      "status": "Approved",
+      "ref": "FIPS204; IR8547 Table 3"
+    },
+    "SLH-DSA": {
+      "class": "post-quantum",
+      "usages": [
+        "signature"
+      ],
+      "status": "Approved",
+      "ref": "FIPS205; IR8547 Table 3"
+    },
+    "HYBRID-KEM": {
+      "class": "hybrid",
+      "usages": [
+        "key-establishment"
+      ],
+      "status": "Hybrid key establishment; can be FIPS 140-validated when at least one input is from an approved scheme",
+      "ref": "IR8547 Sec. 3.2.1 and 4.1.2"
+    },
+    "SHA-1": {
+      "class": "deprecated",
+      "usages": [
+        "hash"
+      ],
+      "status": "Deprecated for all remaining technical applications; disallowed in FIPS-validated modules after 2030",
+      "ref": "IR8547 Table 8 note 4; SP800-131Ar3-ipd Sec. 11",
+      "signature": {
+        "class": "disallowed",
+        "status": "SHA-1 is disallowed for digital signature generation; verification allowed for legacy use (draft)"
+      }
+    },
+    "SHA-224": {
+      "class": "deprecated",
+      "usages": [
+        "hash"
+      ],
+      "status": "Deprecated through Dec 31, 2030 and disallowed thereafter for applying protection (draft)",
+      "ref": "SP800-131Ar3-ipd Sec. 11; IR8547 Table 8"
+    },
+    "SHA-256": {
+      "class": "approved",
+      "usages": [
+        "hash"
+      ],
+      "status": "Approved",
+      "ref": "IR8547 Table 8"
+    },
+    "SHA-384": {
+      "class": "approved",
+      "usages": [
+        "hash"
+      ],
+      "status": "Approved",
+      "ref": "IR8547 Table 8"
+    },
+    "SHA-512": {
+      "class": "approved",
+      "usages": [
+        "hash"
+      ],
+      "status": "Approved",
+      "ref": "IR8547 Table 8"
+    },
+    "SHA-3": {
+      "class": "approved",
+      "usages": [
+        "hash"
+      ],
+      "status": "Approved",
+      "ref": "IR8547 Table 8"
+    },
+    "MD5": {
+      "class": "not-approved",
+      "usages": [
+        "hash"
+      ],
+      "status": "Not among the hash functions IR 8547 lists as NIST-approved (Table 8)",
+      "ref": "IR8547 Table 8 (not listed)"
+    },
+    "RIPEMD-160": {
+      "class": "not-approved",
+      "usages": [
+        "hash"
+      ],
+      "status": "Not among the hash functions IR 8547 lists as NIST-approved (Table 8)",
+      "ref": "IR8547 Table 8 (not listed)"
+    },
+    "BLAKE2": {
+      "class": "not-approved",
+      "usages": [
+        "hash"
+      ],
+      "status": "Not among the hash functions IR 8547 lists as NIST-approved (Table 8)",
+      "ref": "IR8547 Table 8 (not listed)"
+    },
+    "AES": {
+      "class": "approved",
+      "usages": [
+        "encryption"
+      ],
+      "status": "Approved",
+      "ref": "IR8547 Table 6"
+    },
+    "ECB": {
+      "class": "disallowed",
+      "usages": [
+        "encryption"
+      ],
+      "status": "ECB is disallowed for encrypting secret data; allowed for legacy use (draft)",
+      "ref": "SP800-131Ar3-ipd Sec. 2.2",
+      "decryption": {
+        "class": "legacy-use",
+        "status": "ECB decryption is allowed for legacy use (draft)"
+      }
+    },
+    "TDEA": {
+      "class": "disallowed",
+      "usages": [
+        "encryption"
+      ],
+      "status": "Encryption using TDEA (Triple DES) is disallowed; decryption allowed for legacy use (draft)",
+      "ref": "SP800-131Ar3-ipd Sec. 2",
+      "decryption": {
+        "class": "legacy-use",
+        "status": "Decryption using TDEA is allowed for legacy use (draft)"
+      }
+    },
+    "DES": {
+      "class": "not-approved",
+      "usages": [
+        "encryption"
+      ],
+      "status": "Not among the block ciphers and AEADs IR 8547 lists as NIST-approved (Tables 6 and 7)",
+      "ref": "IR8547 Tables 6 and 7 (not listed)"
+    },
+    "RC4": {
+      "class": "not-approved",
+      "usages": [
+        "encryption"
+      ],
+      "status": "Not among the block ciphers and AEADs IR 8547 lists as NIST-approved (Tables 6 and 7)",
+      "ref": "IR8547 Tables 6 and 7 (not listed)"
+    },
+    "BLOWFISH": {
+      "class": "not-approved",
+      "usages": [
+        "encryption"
+      ],
+      "status": "Not among the block ciphers and AEADs IR 8547 lists as NIST-approved (Tables 6 and 7)",
+      "ref": "IR8547 Tables 6 and 7 (not listed)"
+    },
+    "CHACHA20": {
+      "class": "not-approved",
+      "usages": [
+        "encryption"
+      ],
+      "status": "Not among the block ciphers and AEADs IR 8547 lists as NIST-approved (Tables 6 and 7)",
+      "ref": "IR8547 Tables 6 and 7 (not listed)"
+    },
+    "XSALSA20": {
+      "class": "not-approved",
+      "usages": [
+        "encryption"
+      ],
+      "status": "Not among the block ciphers and AEADs IR 8547 lists as NIST-approved (Tables 6 and 7)",
+      "ref": "IR8547 Tables 6 and 7 (not listed)"
+    },
+    "HMAC-SHA-1": {
+      "class": "deprecated",
+      "usages": [
+        "mac"
+      ],
+      "status": "HMAC generation using SHA-1 or a 224-bit hash is deprecated through Dec 31, 2030, and disallowed thereafter; verification allowed for legacy use after 2030 (draft)",
+      "ref": "SP800-131Ar3-ipd Sec. 13"
+    },
+    "HMAC-SHA-224": {
+      "class": "deprecated",
+      "usages": [
+        "mac"
+      ],
+      "status": "HMAC generation using SHA-1 or a 224-bit hash is deprecated through Dec 31, 2030, and disallowed thereafter; verification allowed for legacy use after 2030 (draft)",
+      "ref": "SP800-131Ar3-ipd Sec. 13"
+    },
+    "HMAC-MD5": {
+      "class": "review",
+      "usages": [
+        "mac"
+      ],
+      "status": "MD5 is not among the hash functions IR 8547 lists as NIST-approved; no NIST status for HMAC-MD5 specifically is cited here",
+      "ref": "IR8547 Table 8 (not listed)"
+    },
+    "HMAC-SHA-2": {
+      "class": "approved",
+      "usages": [
+        "mac"
+      ],
+      "status": "HMAC with SHA-256, SHA-384 or SHA-512: acceptable with keys of at least 128 bits of security strength (draft)",
+      "ref": "SP800-131Ar3-ipd Sec. 13; IR8547 Table 8"
+    },
+    "HMAC-SHA-3": {
+      "class": "approved",
+      "usages": [
+        "mac"
+      ],
+      "status": "HMAC with SHA3-256, SHA3-384 or SHA3-512: acceptable with keys of at least 128 bits of security strength (draft)",
+      "ref": "SP800-131Ar3-ipd Sec. 13; IR8547 Table 8"
+    },
+    "TLS1.3": {
+      "class": "approved",
+      "usages": [
+        "protocol"
+      ],
+      "status": "TLS 1.3",
+      "ref": "IR8547 Sec. 4.2"
+    },
+    "TLS<1.3": {
+      "class": "not-tls13",
+      "usages": [
+        "protocol"
+      ],
+      "status": "Allows a TLS version below 1.3. Federal agencies must support TLS 1.3 by Jan 2, 2030; TLS 1.3 is the path to hybrid ML-KEM key exchange",
+      "ref": "IR8547 Sec. 4.2"
+    },
+    "UNKNOWN-PUBLIC-KEY": {
+      "class": "review",
+      "usages": [
+        "undetermined"
+      ],
+      "status": "Public-key operation whose key type is set elsewhere (a key file or variable): unclassified until the key type is known. RSA, ECDSA, EdDSA, DH and ECDH keys are quantum-vulnerable",
+      "ref": "IR8547 Tables 2 and 4"
+    }
+  },
+  "migrations": {
+    "hash": {
+      "target": "SHA-256 (or SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512)",
+      "runtime_needs": [],
+      "interop": "Any stored digest, cache key, ETag, signature input or value compared with another system changes. Existing stored values will not match.",
+      "note": "If the digest is only used for a non-security purpose (a cache key, a file name), say so in the plan; the user may choose to keep it."
+    },
+    "mac": {
+      "target": "HMAC-SHA-256 (or HMAC with SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512)",
+      "runtime_needs": [],
+      "interop": "Every party that verifies the MAC (webhooks, signed URLs, cookies) must switch at the same time.",
+      "note": ""
+    },
+    "encryption": {
+      "target": "AES-256-GCM",
+      "runtime_needs": [],
+      "interop": "Data already encrypted must still be decrypted with the old cipher (legacy use) and re-encrypted; plan a read-old/write-new path.",
+      "note": "A new IV/nonce per encryption and authentication-tag handling are required for GCM."
+    },
+    "protocol": {
+      "target": "minimum TLS 1.3",
+      "runtime_needs": [],
+      "interop": "Clients or servers that cannot do TLS 1.3 will fail to connect.",
+      "note": "Hybrid ML-KEM key exchange (for example X25519MLKEM768) needs TLS 1.3 and a TLS library that offers it."
+    },
+    "key-establishment": {
+      "target": "ML-KEM-768 (FIPS 203), alone or in a hybrid with the current scheme",
+      "runtime_needs": [
+        "ml-kem"
+      ],
+      "interop": "Both parties must support ML-KEM. Changes the wire format and key sizes.",
+      "note": "IR 8547 recommends ML-KEM-768 as the default parameter set."
+    },
+    "signature": {
+      "target": "ML-DSA (FIPS 204) or SLH-DSA (FIPS 205), with the parameter set for the security category you need (IR 8547 Table 3)",
+      "runtime_needs": [
+        "ml-dsa"
+      ],
+      "interop": "Every verifier must support the new algorithm; tokens, certificates and stored signatures made with the old key stay old. Usually needs a key rollover and a period accepting both.",
+      "note": "JWT/JOSE and X.509 support for ML-DSA depends on the libraries and on every relying party."
+    },
+    "undetermined": {
+      "target": "decide after finding the key type",
+      "runtime_needs": [],
+      "interop": "Unknown until the key type is known.",
+      "note": "Find where the key is created or loaded; migrate that finding instead."
+    },
+    "decryption": {
+      "target": "keep only to read existing data; remove once that data is re-encrypted",
+      "runtime_needs": [],
+      "interop": "Removing it makes data encrypted earlier unreadable.",
+      "note": ""
+    }
+  },
+  "packages": {
+    "npm": {
+      "node-forge": "general cryptography toolkit (RSA, X.509, TLS)",
+      "node-rsa": "RSA",
+      "elliptic": "elliptic-curve (ECDSA, ECDH, EdDSA)",
+      "jsrsasign": "RSA/ECDSA signatures, JWS, X.509",
+      "jsonwebtoken": "JWT signing and verification",
+      "jose": "JOSE/JWT signing and encryption",
+      "jwa": "JWS algorithms",
+      "jws": "JWS signing",
+      "tweetnacl": "NaCl box (X25519) and sign (Ed25519)",
+      "libsodium-wrappers": "libsodium bindings",
+      "sodium-native": "libsodium bindings",
+      "@noble/curves": "elliptic-curve cryptography",
+      "@noble/ed25519": "Ed25519",
+      "@noble/secp256k1": "secp256k1 ECDSA",
+      "@noble/post-quantum": "post-quantum algorithms",
+      "openpgp": "OpenPGP",
+      "ssh2": "SSH client and server",
+      "crypto-js": "hashes and ciphers in JavaScript",
+      "bcrypt": "password hashing",
+      "bcryptjs": "password hashing",
+      "argon2": "password hashing",
+      "node-jose": "JOSE/JWT",
+      "selfsigned": "X.509 certificate generation",
+      "@peculiar/webcrypto": "WebCrypto implementation",
+      "@peculiar/x509": "X.509",
+      "md5": "MD5 hashing",
+      "sha1": "SHA-1 hashing"
+    },
+    "composer": {
+      "phpseclib/phpseclib": "RSA, EC, DSA, SSH, X.509",
+      "firebase/php-jwt": "JWT signing and verification",
+      "lcobucci/jwt": "JWT signing and verification",
+      "web-token/jwt-framework": "JOSE/JWT",
+      "web-token/jwt-library": "JOSE/JWT",
+      "paragonie/sodium_compat": "libsodium API in PHP",
+      "paragonie/halite": "libsodium wrapper",
+      "defuse/php-encryption": "symmetric encryption",
+      "spomky-labs/otphp": "OTP (HMAC)",
+      "league/oauth2-server": "OAuth 2 server (RSA-signed tokens)",
+      "tymon/jwt-auth": "JWT for Laravel",
+      "php-open-source-saver/jwt-auth": "JWT for Laravel",
+      "simplesamlphp/saml2": "SAML signatures",
+      "robrichards/xmlseclibs": "XML signatures and encryption",
+      "web-auth/webauthn-lib": "WebAuthn"
+    }
+  }
+}

@@ -51,5 +51,14 @@ jobs:
           grep -q '^name: security-sweep$' "$f"
           grep -q '^description: ' "$f"
           test "$(wc -l < "$f")" -le 120
+      - name: cipher-sweep SKILL.md has frontmatter and stays short
+        run: |
+          f=skills/cipher-sweep/SKILL.md
+          head -1 "$f" | grep -qx -- '---'
+          grep -q '^name: cipher-sweep$' "$f"
+          grep -q '^description: ' "$f"
+          test "$(wc -l < "$f")" -le 120
+      - name: cipher-sweep rules.json is valid
+        run: python -c "import json; d=json.load(open('skills/cipher-sweep/rules.json')); assert d['algorithms'] and d['sources']"
       - name: tools.lock.json is valid
         run: python -c "import json; d=json.load(open('skills/security-sweep/tools.lock.json')); assert d['osv-scanner']['platforms']"

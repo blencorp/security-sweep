@@ -1,0 +1,1193 @@
+"""cipher-sweep: inventory, plan, check and revert against sample projects.
+
+Offline and deterministic: runtime probes are replaced with recorded results
+(CIPHER_SWEEP_PROBE), so the tests never depend on the node, php or openssl
+installed on the machine running them."""
+
+import contextlib
+import filecmp
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "skills", "cipher-sweep", "scripts")
+FIXTURES = os.path.join(ROOT, "tests", "fixtures", "cipher-sweep")
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+
+import cipher_sweep  # noqa: E402
+from ciphersweep import keys, patterns, rules, runtimes  # noqa: E402
+
+PROBE_NODE22_NO_PQC = {
+    "node": {"runtime": "node", "version": "22.11.0", "openssl": "3.0.15", "local": True, "command": "node",
+             "caps": {"ml-kem": False, "ml-dsa": False, "tls-hybrid": False}},
+    "php": None,
+    "openssl": None,
+}
+PROBE_NODE22_PQC = {
+    "node": {"runtime": "node", "version": "22.11.0", "openssl": "3.5.0", "local": True, "command": "node",
+             "caps": {"ml-kem": True, "ml-dsa": True, "tls-hybrid": True}},
+    "php": None,
+    "openssl": None,
+}
+
+
+class Env:
+    """A writable copy of a fixture, a private run home and a recorded probe."""
+
+    def __init__(self, fixture, probe=PROBE_NODE22_NO_PQC):
+        self.tmp = tempfile.mkdtemp(prefix="cipher-sweep-test-")
+        self.repo = os.path.join(self.tmp, "repo")
+        shutil.copytree(os.path.join(FIXTURES, fixture), self.repo)
+        probe_path = os.path.join(self.tmp, "probe.json")
+        with open(probe_path, "w") as f:
+            json.dump(probe, f)
+        self.env = {"CIPHER_SWEEP_HOME": os.path.join(self.tmp, "home"), "CIPHER_SWEEP_PROBE": probe_path,
+                    "CIPHER_SWEEP_NOW": "2026-12-03T00:00:00Z"}
+
+    def run(self, *argv):
+        out = io.StringIO()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cipher_sweep.main(list(argv))
+        return code, out.getvalue() + err.getvalue()
+
+    def json(self, *argv):
+        code, out = self.run(*argv, "--json")
+        return code, json.loads(out)
+
+    def edit(self, rel, old, new):
+        p = os.path.join(self.repo, rel)
+        with open(p) as f:
+            text = f.read()
+        assert old in text, (old, rel)
+        with open(p, "w") as f:
+            f.write(text.replace(old, new, 1))
+
+    def close(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def _by(findings, algorithm, file=None):
+    return [f for f in findings if f["algorithm"] == algorithm and (file is None or f["file"] == file)]
+
+
+class InventoryTest(unittest.TestCase):
+    def setUp(self):
+        self.e = Env("app")
+        self.addCleanup(self.e.close)
+        self.code, self.scan = self.e.json("scan", "--repo", self.e.repo)
+
+    def test_status_is_incomplete_because_of_a_dynamic_algorithm(self):
+        self.assertEqual(self.code, 2)
+        self.assertEqual(self.scan["status"], "INCOMPLETE")
+        self.assertTrue(any("run time" in r for r in self.scan["incomplete"]))
+
+    def test_expected_findings(self):
+        got = {(f["algorithm"], f["usage"], f["file"], f["line"]) for f in self.scan["findings"]}
+        want = {
+            ("RSA", "signature", "certs/server.crt", 1),
+            ("RSA", "undetermined", "lib/Legacy.php", 30),
+            ("ECDH", "key-establishment", "nginx/site.conf", 5),
+            ("RSA", "signature", "src/tokens.js", 5),
+            ("ECDH", "key-establishment", "src/tokens.js", 17),
+            ("TDEA", "encryption", "lib/Legacy.php", 14),
+            ("SHA-1", "hash", "src/tokens.js", 9),
+            ("MD5", "hash", "lib/Legacy.php", 9),
+            ("TLS<1.3", "protocol", "nginx/site.conf", 4),
+            ("TLS<1.3", "protocol", "src/server.js", 7),
+            ("UNKNOWN-PUBLIC-KEY", "signature", "lib/Legacy.php", 19),
+            ("HMAC-SHA-1", "mac", "lib/Legacy.php", 25),
+            ("dynamic", "hash", "src/tokens.js", 23),
+        }
+        self.assertEqual(got, want)
+
+    def test_approved_and_post_quantum_uses_are_inventoried(self):
+        inv = {(f["algorithm"], f["file"]) for f in self.scan["inventory"]}
+        self.assertIn(("SHA-256", "src/tokens.js"), inv)
+        self.assertIn(("SHA-256", "lib/Legacy.php"), inv)
+        self.assertIn(("ML-DSA", "certs/signer-mldsa.pub.pem"), inv)
+
+    def test_every_attention_finding_cites_a_source_or_says_it_cannot(self):
+        srcs = set(rules.load()["sources"])
+        for f in self.scan["findings"]:
+            if f["algorithm"] == "dynamic":
+                self.assertIsNone(f["ref"])
+                continue
+            self.assertTrue(f["ref"], f)
+            self.assertTrue(any(s.split("-")[0] in f["ref"] or s in f["ref"] for s in srcs), f["ref"])
+
+    def test_certificate_details_and_expiry_note(self):
+        cert = _by(self.scan["findings"], "RSA", "certs/server.crt")[0]
+        self.assertEqual(cert["bits"], 2048)
+        self.assertEqual(cert["signed_with"], "RSA-SHA-256")
+        self.assertIn("after 2035", cert.get("note", ""))
+
+    def test_deadlines_attached_to_quantum_vulnerable_findings(self):
+        for f in self.scan["findings"]:
+            if f["class"] == "quantum-vulnerable":
+                self.assertTrue(any("EO 14412" in d for d in f["deadlines"]), f)
+
+    def test_evidence_is_only_the_matched_text(self):
+        for f in self.scan["findings"] + self.scan["inventory"]:
+            self.assertLessEqual(len(f["evidence"]), 120)
+        hmac = _by(self.scan["findings"], "HMAC-SHA-1")[0]
+        self.assertNotIn("$secret", hmac["evidence"])
+
+    def test_dependencies_are_context(self):
+        names = {(d["name"], d["direct"]) for d in self.scan["dependencies"]}
+        self.assertEqual(names, {("jsonwebtoken", True), ("jws", False)})
+
+    def test_declared_runtime(self):
+        decl = self.scan["runtimes"]["declared"]["node"]
+        self.assertEqual(decl[0]["version"], "22.11.0")
+        self.assertTrue(decl[0]["pinned"])
+
+    def test_filter_by_algorithm_and_class(self):
+        _, only = self.e.json("scan", "--repo", self.e.repo, "--algorithm", "sha1")
+        self.assertEqual({f["algorithm"] for f in only["findings"]}, {"SHA-1", "HMAC-SHA-1"})
+        _, qv = self.e.json("scan", "--repo", self.e.repo, "--algorithm", "quantum-vulnerable")
+        self.assertTrue(qv["findings"])
+        self.assertEqual({f["class"] for f in qv["findings"]}, {"quantum-vulnerable"})
+
+    def test_filter_by_parameter(self):
+        _, p256 = self.e.json("scan", "--repo", self.e.repo, "--algorithm", "P-256")
+        self.assertEqual({(f["file"], f["line"]) for f in p256["findings"]}, {("nginx/site.conf", 5), ("src/tokens.js", 17)})
+        _, x = self.e.json("scan", "--repo", self.e.repo, "--algorithm", "X25519")
+        self.assertEqual({(f["file"], f["line"]) for f in x["findings"]}, {("nginx/site.conf", 5)})
+        _, tls = self.e.json("scan", "--repo", self.e.repo, "--algorithm", "tls1.2")
+        self.assertEqual(len(tls["findings"]), 2)
+        _, d3 = self.e.json("scan", "--repo", self.e.repo, "--algorithm", "3des")
+        self.assertEqual([f["algorithm"] for f in d3["findings"]], ["TDEA"])
+
+    def test_unknown_filter_name_is_never_read_as_not_used(self):
+        code, out = self.e.run("scan", "--repo", self.e.repo, "--algorithm", "whirlpool3")
+        self.assertIn("'whirlpool3' is not a name cipher-sweep recognises", out)
+        _, out = self.e.run("scan", "--repo", self.e.repo, "--algorithm", "Kyber")
+        self.assertIn("'Kyber': no use found in what was scanned", out)
+
+    def test_output_stays_outside_the_project(self):
+        before = sorted(os.listdir(self.e.repo))
+        self.e.run("plan", "--repo", self.e.repo)
+        self.assertEqual(sorted(os.listdir(self.e.repo)), before)
+
+
+class DecoyTest(unittest.TestCase):
+    def test_comments_strings_variables_and_methods_are_not_findings(self):
+        e = Env("decoy")
+        self.addCleanup(e.close)
+        code, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(scan["findings"], [], scan["findings"])
+        self.assertEqual(scan["inventory"], [])
+        self.assertEqual(code, 0)
+
+    def test_zero_findings_still_states_blind_spots(self):
+        e = Env("decoy")
+        self.addCleanup(e.close)
+        _, out = e.run("scan", "--repo", e.repo)
+        self.assertIn("Zero findings never means", out)
+
+
+class CoverageTest(unittest.TestCase):
+    def test_unscanned_language_and_private_key_make_it_incomplete_and_reported(self):
+        e = Env("decoy")
+        self.addCleanup(e.close)
+        with open(os.path.join(e.repo, "tool.py"), "w") as f:
+            f.write("import hashlib\nhashlib.sha1(b'')\n")
+        # Generated at test time: no private key is committed to the repository.
+        with open(os.path.join(e.repo, "deploy.key"), "w") as f:
+            f.write("-----BEGIN EC PRIVATE KEY-----\nTm90IGEgcmVhbCBrZXk=\n-----END EC PRIVATE KEY-----\n")
+        code, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("Python" in r for r in scan["incomplete"]))
+        pk = [f for f in scan["findings"] if f["source"] == "private-key"]
+        self.assertEqual(len(pk), 1)
+        self.assertEqual(pk[0]["algorithm"], "EC")
+        self.assertNotIn("Tm90", json.dumps(scan))
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual([p["status"] for p in plans if p["id"] == pk[0]["id"]], ["inventory only"])
+
+    def test_exclude_skips_paths_and_says_so(self):
+        e = Env("app")
+        self.addCleanup(e.close)
+        _, scan = e.json("scan", "--repo", e.repo, "--exclude", "lib", "--exclude", "certs/*")
+        files = {f["file"] for f in scan["findings"] + scan["inventory"]}
+        self.assertFalse(any(f.startswith(("lib/", "certs/")) for f in files), files)
+        self.assertIn("src/tokens.js", files)
+        self.assertTrue(any("--exclude lib certs/*" in b for b in scan["blind_spots"]))
+
+    def test_manifest_without_lockfile_is_incomplete(self):
+        e = Env("decoy")
+        self.addCleanup(e.close)
+        with open(os.path.join(e.repo, "package.json"), "w") as f:
+            json.dump({"name": "x", "dependencies": {"node-forge": "1.3.1"}}, f)
+        code, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("no lockfile" in r for r in scan["incomplete"]))
+
+
+class PlanTest(unittest.TestCase):
+    def setUp(self):
+        self.e = Env("app")
+        self.addCleanup(self.e.close)
+        self.e.run("scan", "--repo", self.e.repo)
+        _, self.scan = self.e.json("scan", "--repo", self.e.repo)
+        _, plans = self.e.json("plan", "--repo", self.e.repo)
+        self.plans = {(p["algorithm"], p["file"]): p for p in plans}
+
+    def test_nothing_is_ready_without_approval(self):
+        statuses = {p["status"] for p in self.plans.values()}
+        self.assertNotIn("ready to apply", statuses)
+        self.assertLessEqual(statuses, {"needs your approval", "blocked", "inventory only"})
+
+    def test_pqc_migration_blocked_when_declared_runtime_lacks_it(self):
+        p = self.plans[("ECDH", "src/tokens.js")]
+        self.assertEqual(p["status"], "blocked")
+        self.assertEqual(p["readiness"]["state"], "missing")
+
+    def test_pqc_migration_needs_approval_when_runtime_has_it(self):
+        e = Env("app", PROBE_NODE22_PQC)
+        self.addCleanup(e.close)
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        p = [x for x in plans if x["algorithm"] == "ECDH" and x["file"] == "src/tokens.js"][0]
+        self.assertEqual(p["status"], "needs your approval")
+        self.assertIn("ML-KEM-768", p["target"])
+
+    def test_local_probe_of_a_different_version_is_unknown(self):
+        probe = json.loads(json.dumps(PROBE_NODE22_PQC))
+        probe["node"]["version"] = "26.1.0"
+        e = Env("app", probe)
+        self.addCleanup(e.close)
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        p = [x for x in plans if x["algorithm"] == "ECDH" and x["file"] == "src/tokens.js"][0]
+        self.assertEqual(p["status"], "blocked")
+        self.assertEqual(p["readiness"]["state"], "unknown")
+        self.assertIn("--node-cmd", p["why"])
+
+    def test_unpinned_declared_runtime_is_unknown_even_when_local_has_it(self):
+        e = Env("app", PROBE_NODE22_PQC)
+        self.addCleanup(e.close)
+        with open(os.path.join(e.repo, "Dockerfile"), "w") as f:
+            f.write("FROM node:22\n")
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        p = [x for x in plans if x["algorithm"] == "ECDH" and x["file"] == "src/tokens.js"][0]
+        self.assertEqual((p["status"], p["readiness"]["state"]), ("blocked", "unknown"))
+
+    def test_nvmrc_with_v_prefix_is_pinned(self):
+        decl = runtimes.declared(FIXTURES, [])
+        self.assertEqual(decl, {"node": [], "php": []})
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        with open(os.path.join(tmp, ".nvmrc"), "w") as f:
+            f.write("v22.11.0\n")
+        self.assertTrue(runtimes.declared(tmp, [".nvmrc"])["node"][0]["pinned"])
+
+    def test_web_server_groups_need_a_probe_of_its_tls_library(self):
+        p = self.plans[("ECDH", "nginx/site.conf")]
+        self.assertEqual(p["status"], "blocked")
+        self.assertIn("--openssl-cmd", p["why"])
+
+    def test_undetermined_rsa_needs_usage(self):
+        p = self.plans[("RSA", "lib/Legacy.php")]
+        self.assertEqual(p["status"], "blocked")
+        self.assertIn("--usage", p["why"])
+
+    def test_certificate_is_inventory_only(self):
+        self.assertEqual(self.plans[("RSA", "certs/server.crt")]["status"], "inventory only")
+
+    def test_fix_without_approval_takes_no_snapshot(self):
+        fid = _by(self.scan["findings"], "SHA-1")[0]["id"]
+        code, out = self.e.run("plan", "--repo", self.e.repo, "--fix", fid)
+        self.assertEqual(code, 0)
+        self.assertIn("--approve migration", out)
+        code, out = self.e.run("check", fid, "--repo", self.e.repo)
+        self.assertEqual(code, 3)
+        self.assertIn("no approved plan", out)
+
+    def test_inventory_item_cannot_be_planned(self):
+        code, out = self.e.run("plan", "--repo", self.e.repo, "--fix", "I1")
+        self.assertEqual(code, 3)
+
+
+class MigrationLoopTest(unittest.TestCase):
+    def setUp(self):
+        self.e = Env("app")
+        self.addCleanup(self.e.close)
+        _, self.scan = self.e.json("scan", "--repo", self.e.repo)
+        self.ids = {(f["algorithm"], f["file"]): f["id"] for f in self.scan["findings"]}
+
+    def _approve(self, key, *extra):
+        fid = self.ids[key]
+        code, out = self.e.run("plan", "--repo", self.e.repo, "--fix", fid, "--approve", "migration", *extra)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Change only:", out)
+        return fid
+
+    def test_migrated_requires_scope_rescan_and_tests(self):
+        fid = self._approve(("SHA-1", "src/tokens.js"))
+        self.assertEqual(self.e.run("check", fid, "--repo", self.e.repo)[0], 1)  # nothing changed yet
+        self.e.edit("src/tokens.js", "createHash('sha1')", "createHash('sha256')")
+        code, res = self.e.json("check", fid, "--repo", self.e.repo)
+        self.assertEqual(res["status"], "awaiting_tests")
+        self.assertEqual(res["now_uses"], ["SHA-256"])
+        code, res = self.e.json("check", fid, "--repo", self.e.repo, "--tests", "pass")
+        self.assertEqual((code, res["status"]), (0, "migrated"))
+        code, out = self.e.run("report", "--repo", self.e.repo)
+        self.assertIn("| %s | SHA-1 | hash | src/tokens.js:9 | migrated |" % fid, out)
+        self.assertIn("does not mean the project is quantum-safe", out)
+
+    def test_change_outside_the_plan_fails_and_revert_lists_it(self):
+        fid = self._approve(("MD5", "lib/Legacy.php"))
+        self.e.edit("lib/Legacy.php", "return md5($value);", "return hash('sha256', $value);")
+        self.e.edit("src/server.js", "minVersion: 'TLSv1.2'", "minVersion: 'TLSv1.3'")
+        code, res = self.e.json("check", fid, "--repo", self.e.repo)
+        self.assertEqual((code, res["status"]), (1, "out_of_scope"))
+        self.assertEqual([c["path"] for c in res["outside"]], ["src/server.js"])
+        code, out = self.e.run("revert", fid, "--repo", self.e.repo, "--reason", "scope")
+        self.assertEqual(code, 0)
+        self.assertIn("src/server.js", out)
+        self.assertTrue(filecmp.cmp(os.path.join(self.e.repo, "lib/Legacy.php"),
+                                    os.path.join(FIXTURES, "app", "lib", "Legacy.php"), shallow=False))
+
+    def test_introducing_a_weaker_algorithm_fails(self):
+        fid = self._approve(("HMAC-SHA-1", "lib/Legacy.php"))
+        self.e.edit("lib/Legacy.php", "hash_hmac('sha1'", "hash_hmac('md5'")
+        code, res = self.e.json("check", fid, "--repo", self.e.repo)
+        self.assertEqual((code, res["status"]), (1, "introduced"))
+        self.assertEqual(res["introduced"][0]["algorithm"], "HMAC-MD5")
+
+    def test_removing_a_different_finding_does_not_count(self):
+        fid = self._approve(("MD5", "lib/Legacy.php"))
+        self.e.edit("lib/Legacy.php", "hash_hmac('sha1'", "hash_hmac('sha256'")
+        code, res = self.e.json("check", fid, "--repo", self.e.repo)
+        self.assertEqual(res["status"], "not_removed")
+
+    def test_changing_two_identical_uses_is_too_broad(self):
+        self.e.edit("src/tokens.js", "function etag(body) {",
+                    "function legacyEtag(body) {\n  return crypto.createHash('sha1').update(body).digest('hex');\n}\n\nfunction etag(body) {")
+        _, scan = self.e.json("scan", "--repo", self.e.repo)
+        sha1 = [f for f in scan["findings"] if f["algorithm"] == "SHA-1"]
+        self.assertEqual(len(sha1), 2)
+        self.assertEqual(sha1[0]["key"], sha1[1]["key"])
+        fid = sha1[0]["id"]
+        self.e.run("plan", "--repo", self.e.repo, "--fix", fid, "--approve", "migration")
+        p = os.path.join(self.e.repo, "src/tokens.js")
+        with open(p) as f:
+            text = f.read()
+        with open(p, "w") as f:
+            f.write(text.replace("createHash('sha1')", "createHash('sha256')"))
+        code, res = self.e.json("check", fid, "--repo", self.e.repo)
+        self.assertEqual((code, res["status"]), (1, "too_broad"))
+        self.e.run("revert", fid, "--repo", self.e.repo)
+        self.e.edit("src/tokens.js", "createHash('sha1')", "createHash('sha256')")
+        self.assertEqual(self.e.json("check", fid, "--repo", self.e.repo, "--tests", "pass")[1]["status"], "migrated")
+        _, out = self.e.run("report", "--repo", self.e.repo)
+        self.assertEqual(out.count("| migrated |"), 1, out)
+        self.assertEqual(out.count("| SHA-1 | hash |"), 2)
+
+    def test_report_keeps_changes_after_a_rescan(self):
+        fid = self._approve(("SHA-1", "src/tokens.js"))
+        self.e.edit("src/tokens.js", "createHash('sha1')", "createHash('sha256')")
+        self.e.run("check", fid, "--repo", self.e.repo, "--tests", "pass")
+        self.e.run("scan", "--repo", self.e.repo)
+        _, out = self.e.run("report", "--repo", self.e.repo)
+        self.assertIn("earlier scan", out)
+        self.assertIn("| %s | SHA-1 | src/tokens.js:9 | migrated |" % fid, out)
+
+    def test_test_file_edit_needs_explicit_allowance(self):
+        os.makedirs(os.path.join(self.e.repo, "test"))
+        with open(os.path.join(self.e.repo, "test", "tokens.test.js"), "w") as f:
+            f.write("// expects sha1 output\n")
+        fid = self._approve(("SHA-1", "src/tokens.js"))
+        self.e.edit("src/tokens.js", "createHash('sha1')", "createHash('sha256')")
+        self.e.edit("test/tokens.test.js", "sha1", "sha256")
+        self.assertEqual(self.e.json("check", fid, "--repo", self.e.repo)[1]["status"], "out_of_scope")
+        self.e.run("revert", fid, "--repo", self.e.repo)
+        self.e.edit("test/tokens.test.js", "sha256", "sha1")
+        self._approve(("SHA-1", "src/tokens.js"), "--allow-file", "test/tokens.test.js")
+        self.e.edit("src/tokens.js", "createHash('sha1')", "createHash('sha256')")
+        self.e.edit("test/tokens.test.js", "sha1", "sha256")
+        self.assertEqual(self.e.json("check", fid, "--repo", self.e.repo, "--tests", "pass")[1]["status"], "migrated")
+
+    def test_revert_refused_when_a_later_kept_fix_changed_the_same_file(self):
+        md5 = self._approve(("MD5", "lib/Legacy.php"))
+        hmac = self._approve(("HMAC-SHA-1", "lib/Legacy.php"))
+        self.e.edit("lib/Legacy.php", "hash_hmac('sha1'", "hash_hmac('sha256'")
+        self.assertEqual(self.e.json("check", hmac, "--repo", self.e.repo, "--tests", "pass")[1]["status"], "migrated")
+        code, out = self.e.run("revert", md5, "--repo", self.e.repo)
+        self.assertEqual(code, 3)
+        self.assertIn("restoring would undo it", out)
+
+    def test_finding_already_gone_cannot_be_planned(self):
+        self.e.edit("src/tokens.js", "createHash('sha1')", "createHash('sha256')")
+        code, out = self.e.run("plan", "--repo", self.e.repo, "--fix", self.ids[("SHA-1", "src/tokens.js")])
+        self.assertEqual(code, 3)
+        self.assertIn("no longer in the project", out)
+
+
+class ReviewRegressionTest(unittest.TestCase):
+    """Reproductions from the independent Codex review, 2026-12-03."""
+
+    def _project(self, files, probe=PROBE_NODE22_NO_PQC):
+        e = Env("decoy", probe)
+        self.addCleanup(e.close)
+        for d in ("src", "lib"):
+            shutil.rmtree(os.path.join(e.repo, d))
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(e.repo, rel)) or e.repo, exist_ok=True)
+            with open(os.path.join(e.repo, rel), "w") as f:
+                f.write(text)
+        return e
+
+    def _approve_first(self, e, algorithm):
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = [f for f in scan["findings"] if f["algorithm"] == algorithm][0]["id"]
+        code, out = e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration")
+        return fid, code, out
+
+    def test_whitespace_before_paren_is_still_found(self):
+        e = self._project({"a.js": "crypto.createHash ('sha1').update('x');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        self.assertTrue(fid)
+
+    def test_deleting_the_use_is_not_a_migration(self):
+        e = self._project({"a.js": "const h = crypto.createHash('sha1');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        e.edit("a.js", "crypto.createHash('sha1')", "null")
+        code, res = e.json("check", fid, "--repo", e.repo, "--tests", "pass")
+        self.assertEqual((code, res["status"]), (1, "no_target"))
+
+    def test_hiding_the_use_in_a_string_is_not_a_migration(self):
+        e = self._project({"a.js": "const h = crypto.createHash('sha1');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        e.edit("a.js", "crypto.createHash('sha1')", "\"crypto.createHash('sha1')\"")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "no_target")
+
+    def test_file_with_private_key_is_never_copied(self):
+        body = "SYNTHETIC_NOT_A_REAL_KEY_BODY"
+        e = self._project({"a.js": "crypto.createHash('sha1');\nconst k = `-----BEGIN RSA PRIVATE KEY-----\n%s\n"
+                                   "-----END RSA PRIVATE KEY-----`;\n" % body})
+        fid, code, out = self._approve_first(e, "SHA-1")
+        self.assertIn("private key material", out)
+        for root, _, files in os.walk(e.env["CIPHER_SWEEP_HOME"]):
+            for name in files:
+                with open(os.path.join(root, name), "rb") as f:
+                    self.assertNotIn(body.encode(), f.read(), os.path.join(root, name))
+
+    def test_revert_replaces_a_symlink_instead_of_following_it(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        outside = os.path.join(e.tmp, "outside.txt")
+        with open(outside, "w") as f:
+            f.write("PRESERVE")
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        os.unlink(os.path.join(e.repo, "a.js"))
+        os.symlink(outside, os.path.join(e.repo, "a.js"))
+        e.run("revert", fid, "--repo", e.repo)
+        with open(outside) as f:
+            self.assertEqual(f.read(), "PRESERVE")
+        self.assertFalse(os.path.islink(os.path.join(e.repo, "a.js")))
+
+    def test_allow_file_through_symlink_is_refused(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        os.symlink(e.tmp, os.path.join(e.repo, "out"))
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = scan["findings"][0]["id"]
+        code, out = e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration", "--allow-file", "out/x.js")
+        self.assertEqual(code, 3)
+        self.assertIn("symlink", out)
+
+    def test_legacy_decryption_during_read_old_write_new_is_allowed(self):
+        e = self._project({"a.php": "<?php\n$c = openssl_encrypt($d, 'des-ede3-cbc', $k, 0, $iv);\n"})
+        fid, _, _ = self._approve_first(e, "TDEA")
+        e.edit("a.php", "openssl_encrypt($d, 'des-ede3-cbc', $k, 0, $iv);",
+               "openssl_encrypt($d, 'aes-256-gcm', $k, 0, $iv, $tag);\n$old = openssl_decrypt($c0, 'des-ede3-cbc', $k, 0, $iv);")
+        code, res = e.json("check", fid, "--repo", e.repo, "--tests", "pass")
+        self.assertEqual((code, res["status"]), (0, "migrated"), res)
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual([(f["algorithm"], f["class"]) for f in scan["findings"]], [("TDEA", "legacy-use")])
+
+    def test_filters_use_effective_parameters(self):
+        e = self._project({
+            "a.js": "crypto.subtle.generateKey({name:'ECDSA', namedCurve:'P-256'}, true, ['sign']);\n",
+            "nginx/site.conf": "SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n",
+        })
+        _, p256 = e.json("scan", "--repo", e.repo, "--algorithm", "P-256")
+        self.assertEqual([f["file"] for f in p256["findings"]], ["a.js"])
+        _, tls = e.json("scan", "--repo", e.repo, "--algorithm", "TLS1.2")
+        self.assertEqual([f["file"] for f in tls["findings"]], ["nginx/site.conf"])
+
+    def test_cryptojs_ecb_mode_is_a_finding(self):
+        e = self._project({"a.js": "CryptoJS.AES.encrypt('x', key, {mode: CryptoJS.mode.ECB});\n"})
+        _, scan = e.json("scan", "--repo", e.repo, "--algorithm", "ECB")
+        self.assertEqual([f["algorithm"] for f in scan["findings"]], ["ECB"])
+
+    def test_unclassified_and_unreadable_inputs_are_incomplete(self):
+        for files in ({"a.js": "crypto.createHash('whirlpool');\n"},
+                      {"a.js": "crypto.createHash('sha1');\0\n"},
+                      {"bad.pem": "-----BEGIN CERTIFICATE-----\nnot-base64!!\n-----END CERTIFICATE-----\n"}):
+            e = self._project(files)
+            code, scan = e.json("scan", "--repo", e.repo)
+            self.assertEqual((code, scan["status"]), (2, "INCOMPLETE"), files)
+
+    def test_report_does_not_claim_migrated_after_the_old_use_returns(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        e.edit("a.js", "'sha1'", "'sha256'")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        e.edit("a.js", "'sha256'", "'sha1'")
+        _, out = e.run("report", "--repo", e.repo)
+        self.assertIn("changed after that check", out)
+        self.assertIn("Migrated (scope check, rescan and tests passed): 0.", out)
+
+    def test_strings_and_unrelated_properties_are_not_findings(self):
+        e = self._project({"a.js": "const example = \"crypto.createHash('sha1')\";\nconst sku = \"RS256\";\n"
+                                   "const person = {name:\"ECDSA\"};\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(scan["findings"], [])
+
+    def test_manifest_with_the_wrong_shape_does_not_crash(self):
+        e = self._project({"package.json": "[]", "composer.json": "{\"require\": [1]}"})
+        code, scan = e.json("scan", "--repo", e.repo)
+        self.assertIn(code, (0, 2))
+
+    def test_hmac_sha3_is_not_labelled_sha2(self):
+        e = self._project({"a.js": "crypto.createHmac('sha3-256', k);\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual([f["algorithm"] for f in scan["inventory"]], ["HMAC-SHA-3"])
+
+
+class ReviewRound2Test(unittest.TestCase):
+    """Variants from the second Codex review, 2026-12-03."""
+
+    _project = ReviewRegressionTest._project
+    _approve_first = ReviewRegressionTest._approve_first
+
+    def test_restore_never_uses_a_planted_temp_file(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        outside = os.path.join(e.tmp, "outside.txt")
+        with open(outside, "w") as f:
+            f.write("PRESERVE")
+        with open(os.path.join(e.repo, "keep.txt"), "w") as f:
+            f.write("KEEP")
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        os.symlink(outside, os.path.join(e.repo, "a.js.cipher-sweep-restore"))
+        e.edit("a.js", "'sha1'", "'sha256'")
+        e.run("revert", fid, "--repo", e.repo)
+        with open(outside) as f:
+            self.assertEqual(f.read(), "PRESERVE")
+        self.assertFalse(os.path.islink(os.path.join(e.repo, "a.js")))
+        with open(os.path.join(e.repo, "a.js")) as f:
+            self.assertIn("'sha1'", f.read())
+        self.assertFalse([n for n in os.listdir(e.repo) if n.startswith(".cipher-sweep-")])
+
+    def test_revert_keeps_file_permissions(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        os.chmod(os.path.join(e.repo, "a.js"), 0o755)
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        e.edit("a.js", "'sha1'", "'sha256'")
+        e.run("revert", fid, "--repo", e.repo)
+        self.assertEqual(os.stat(os.path.join(e.repo, "a.js")).st_mode & 0o777, 0o755)
+
+    def test_unreachable_or_unrelated_target_is_not_enough(self):
+        e = self._project({"a.js": "const c = require('crypto');\n\n\n\n\n\nconst h = c.createHash('sha1');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        e.edit("a.js", "const c = require('crypto');", "const c = require('crypto'); c.createHash('sha256');")
+        e.edit("a.js", "c.createHash('sha1')", "null")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "no_target")
+
+    def test_wrong_cipher_or_decrypt_is_not_the_target(self):
+        for repl in ("createCipheriv('aes-128-cbc', key, iv)", "createDecipheriv('aes-256-gcm', key, iv)"):
+            e = self._project({"a.js": "const x = crypto.createCipheriv('des-ede3-cbc', key, iv);\n"})
+            fid, _, _ = self._approve_first(e, "TDEA")
+            e.edit("a.js", "createCipheriv('des-ede3-cbc', key, iv)", repl)
+            self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "no_target", repl)
+        e = self._project({"a.js": "const x = crypto.createCipheriv('des-ede3-cbc', key, iv);\n"})
+        fid, _, _ = self._approve_first(e, "TDEA")
+        e.edit("a.js", "createCipheriv('des-ede3-cbc', key, iv)", "createCipheriv('aes-256-gcm', key, iv)")
+        code, out = e.run("check", fid, "--repo", e.repo, "--tests", "pass")
+        self.assertIn("migrated", out)
+        self.assertIn("+const x = crypto.createCipheriv('aes-256-gcm'", out)
+
+    def test_argument_names_do_not_make_encryption_legacy_decryption(self):
+        e = self._project({"a.php": "<?php\nopenssl_encrypt($decryptMe, 'des-ede3-cbc', $k, 0, $iv);\n"
+                                    "openssl_encrypt('decrypt this', 'des-ede3-cbc', $k, 0, $iv);\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual({(f["usage"], f["class"]) for f in scan["findings"]}, {("encryption", "disallowed")})
+
+    def test_escaped_key_markers_and_key_stores_are_never_copied(self):
+        body = "SYNTHETIC_BODY_7428"
+        e = self._project({"a.js": "const key='-----BEGIN RSA PRIVATE\\x20KEY-----\\n%s\\n-----END RSA PRIVATE\\x20KEY-----';\n"
+                                   "crypto.createHash('sha1');\n" % body})
+        _, _, out = self._approve_first(e, "SHA-1")
+        self.assertIn("private key material", out)
+        e2 = self._project({"a.js": "crypto.createHash('sha1');\n", "secret.p12": body})
+        _, scan = e2.json("scan", "--repo", e2.repo)
+        fid = [f for f in scan["findings"] if f["algorithm"] == "SHA-1"][0]["id"]
+        code, out = e2.run("plan", "--repo", e2.repo, "--fix", fid, "--approve", "migration", "--allow-file", "secret.p12")
+        self.assertIn("key-store", out)
+        for env in (e, e2):
+            for root, _, files in os.walk(env.env["CIPHER_SWEEP_HOME"]):
+                for name in files:
+                    with open(os.path.join(root, name), "rb") as f:
+                        self.assertNotIn(body.encode(), f.read())
+
+    def test_template_expressions_and_regex_literals_are_code(self):
+        e = self._project({"a.js": "console.log(`${crypto.createHash('sha1').digest('hex')}`);\n",
+                           "b.js": "const q = /\"/; crypto.createHash('md5');\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(sorted(f["algorithm"] for f in scan["findings"]), ["MD5", "SHA-1"])
+
+    def test_context_comes_from_code_not_strings_and_spans_lines(self):
+        e = self._project({"a.js": "const example='token'; const sku='RS256';\nconst d='subtle'; const p={name:'ECDSA'};\n",
+                           "b.js": "jwt.sign(payload, key, {\n  algorithm:\n    'RS256'\n});\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual([(f["file"], f["algorithm"]) for f in scan["findings"]], [("b.js", "RSA")])
+
+    def test_curve_found_in_any_property_order_and_hmac_alias_is_complete(self):
+        e = self._project({"a.js": "crypto.subtle.generateKey({namedCurve:'P-256',name:'ECDSA'},true,['sign']);\n"
+                                   "crypto.createHmac('sha3-256', k);\n"})
+        _, p256 = e.json("scan", "--repo", e.repo, "--algorithm", "P-256")
+        self.assertEqual(len(p256["findings"]), 1)
+        _, hmac = e.json("scan", "--repo", e.repo, "--algorithm", "HMAC")
+        self.assertEqual([f["algorithm"] for f in hmac["inventory"]], ["HMAC-SHA-3"])
+
+
+class ReviewRound3Test(unittest.TestCase):
+    """Variants from the third Codex review, 2026-12-03."""
+
+    _project = ReviewRegressionTest._project
+    _approve_first = ReviewRegressionTest._approve_first
+
+    def test_check_never_prints_key_material_added_after_planning(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        e.edit("a.js", "crypto.createHash('sha1');",
+               "crypto.createHash('sha256');\nconst key={\"kty\":\"RSA\",\"d\":\"SYNTHETIC_PRIVATE_EXPONENT_5fa9\"};")
+        code, out = e.run("check", fid, "--repo", e.repo, "--tests", "none")
+        self.assertEqual(code, 1)
+        self.assertNotIn("SYNTHETIC_PRIVATE_EXPONENT", out)
+        self.assertIn("key material", out)
+
+    def test_revert_refuses_a_parent_symlinked_inside_the_project(self):
+        e = self._project({"src/a.js": "crypto.createHash('sha1');\n", "unrelated/a.js": "PRESERVE\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        shutil.rmtree(os.path.join(e.repo, "src"))
+        os.symlink(os.path.join(e.repo, "unrelated"), os.path.join(e.repo, "src"))
+        code, out = e.run("revert", fid, "--repo", e.repo)
+        self.assertEqual(code, 3)
+        with open(os.path.join(e.repo, "unrelated", "a.js")) as f:
+            self.assertEqual(f.read(), "PRESERVE\n")
+
+    def test_sodium_query_or_decrypt_is_not_the_encryption_target(self):
+        for repl in ("var_export(sodium_crypto_aead_aes256gcm_is_available());",
+                     "sodium_crypto_aead_aes256gcm_decrypt($data, '', $iv, $key);"):
+            e = self._project({"a.php": "<?php\nopenssl_encrypt($data, 'des-ede3-cbc', $key, 0, $iv);\n"})
+            fid, _, _ = self._approve_first(e, "TDEA")
+            e.edit("a.php", "openssl_encrypt($data, 'des-ede3-cbc', $key, 0, $iv);", repl)
+            self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "no_target", repl)
+        e = self._project({"a.php": "<?php\nopenssl_encrypt($data, 'des-ede3-cbc', $key, 0, $iv);\n"})
+        fid, _, _ = self._approve_first(e, "TDEA")
+        e.edit("a.php", "openssl_encrypt($data, 'des-ede3-cbc', $key, 0, $iv);",
+               "sodium_crypto_aead_aes256gcm_encrypt($data, '', $nonce, $key);")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+
+    def test_invented_cipher_names_are_not_targets(self):
+        e = self._project({"a.js": "const x = crypto.createCipheriv('des-ede3-cbc', key, iv);\n"})
+        fid, _, _ = self._approve_first(e, "TDEA")
+        e.edit("a.js", "'des-ede3-cbc'", "'aes-256-gcm-invalid'")
+        self.assertNotEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+
+    def test_regex_text_is_not_a_call_and_regex_after_if_hides_nothing(self):
+        e = self._project({"a.js": "const re=/createHash('sha1')/;\n",
+                           "b.js": "if(true) /\"/.test('x'); console.log(c.createHash('sha1'));\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual([(f["file"], f["algorithm"]) for f in scan["findings"]], [("b.js", "SHA-1")])
+
+    def test_js_object_jwk_and_late_binary_are_never_copied(self):
+        body = "SYNTHETIC_PRIVATE_EXPONENT_7428"
+        e = self._project({"a.js": "const k={kty:'RSA', n:'AQAB', e:'AQAB', d:'%s'};\ncrypto.createHash('sha1');\n" % body})
+        _, _, out = self._approve_first(e, "SHA-1")
+        self.assertIn("private or secret JWK", out)
+        e2 = self._project({"a.js": "crypto.createHash('sha1');\n", "b.txt": " " * 9000 + "\0" + body})
+        _, scan = e2.json("scan", "--repo", e2.repo)
+        fid = scan["findings"][0]["id"]
+        _, out = e2.run("plan", "--repo", e2.repo, "--fix", fid, "--approve", "migration", "--allow-file", "b.txt")
+        self.assertIn("binary", out)
+        for env in (e, e2):
+            for root, _, files in os.walk(env.env["CIPHER_SWEEP_HOME"]):
+                for name in files:
+                    with open(os.path.join(root, name), "rb") as f:
+                        self.assertNotIn(body.encode(), f.read())
+
+    def test_names_need_crypto_syntax_not_nearby_identifiers(self):
+        e = self._project({"a.js": "const token=1; const sku='RS256';\nconst subtle=0; const person={name:'ECDSA'};\n",
+                           "b.js": "new Key($k, 'x');\njwt.verify(t, k, { algorithms: ['RS256', 'ES256'] });\n"
+                                   "crypto.subtle.sign({name:'ECDSA', hash:'SHA-256'}, k, d);\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(sorted((f["file"], f["algorithm"]) for f in scan["findings"]),
+                         [("b.js", "ECDSA"), ("b.js", "ECDSA"), ("b.js", "RSA")])
+
+
+class ReviewRound4Test(unittest.TestCase):
+    """Variants from the fourth Codex review, 2026-12-03."""
+
+    _project = ReviewRegressionTest._project
+    _approve_first = ReviewRegressionTest._approve_first
+    SECRET = "U1lOVEhFVElDX1NFQ1JFVF9LRVlfQlFURVNfMDAwMDA"
+
+    def _assert_not_stored(self, e):
+        for root, _, files in os.walk(e.env["CIPHER_SWEEP_HOME"]):
+            for name in files:
+                with open(os.path.join(root, name), "rb") as f:
+                    self.assertNotIn(self.SECRET.encode(), f.read())
+
+    def test_symmetric_jwk_before_planning_is_never_copied(self):
+        e = self._project({"a.js": "const key={kty:\"oct\", k:\"%s\"};\ncrypto.createHash('sha1');\n" % self.SECRET})
+        _, _, out = self._approve_first(e, "SHA-1")
+        self.assertIn("secret JWK", out)
+        self._assert_not_stored(e)
+
+    def test_symmetric_jwk_after_planning_is_never_printed(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        e.edit("a.js", "crypto.createHash('sha1');",
+               "crypto.createHash('sha256');\nconst key={\"kty\":\"oct\",\"k\":\"%s\"};" % self.SECRET)
+        code, out = e.run("check", fid, "--repo", e.repo, "--tests", "none")
+        self.assertEqual(code, 1)
+        self.assertNotIn(self.SECRET, out)
+        self._assert_not_stored(e)
+
+    def test_check_refuses_a_planned_file_replaced_by_a_symlink(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        ext = os.path.join(e.tmp, "external.js")
+        with open(ext, "w") as f:
+            f.write("crypto.createHash('sha256');\n")
+        os.unlink(os.path.join(e.repo, "a.js"))
+        os.symlink(ext, os.path.join(e.repo, "a.js"))
+        code, res = e.json("check", fid, "--repo", e.repo, "--tests", "pass")
+        self.assertEqual((code, res["status"]), (1, "unsafe_path"))
+
+    def test_revert_recreates_a_removed_directory_and_restores_everything(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n", "z/support.txt": "SENTINEL\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = scan["findings"][0]["id"]
+        e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration", "--allow-file", "z/support.txt")
+        e.edit("a.js", "'sha1'", "'sha256'")
+        shutil.rmtree(os.path.join(e.repo, "z"))
+        code, out = e.run("revert", fid, "--repo", e.repo)
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(e.repo, "z", "support.txt")) as f:
+            self.assertEqual(f.read(), "SENTINEL\n")
+        with open(os.path.join(e.repo, "a.js")) as f:
+            self.assertIn("'sha1'", f.read())
+
+    def test_displayed_targets_match_what_check_accepts(self):
+        for repl, want in (("createHmac('sha512', key)", "migrated"), ("createHmac('sha224', key)", "introduced")):
+            e = self._project({"a.js": "const m = crypto.createHmac('sha1', key);\n"})
+            fid, _, out = self._approve_first(e, "HMAC-SHA-1")
+            self.assertIn("SHA-512", out)
+            e.edit("a.js", "createHmac('sha1', key)", repl)
+            self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], want, repl)
+
+
+class AntigravityReviewTest(unittest.TestCase):
+    """Findings from the independent Antigravity review, 2026-12-03."""
+
+    _project = ReviewRegressionTest._project
+    _approve_first = ReviewRegressionTest._approve_first
+
+    def _search(self, files, term):
+        e = self._project(files)
+        _, out = e.json("scan", "--repo", e.repo, "--algorithm", term)
+        return out
+
+    def test_search_finds_parameters_versions_and_composites(self):
+        cases = [
+            ("AES", {"a.js": "crypto.createCipheriv('aes-128-ecb', k, null);\n"}),
+            ("P-256", {"a.js": "crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });\n"}),
+            ("TLSv1.2", {"nginx/s.conf": "SSLProtocol all -SSLv3\n"}),
+            ("TLSv1.3", {"nginx/s.conf": "SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1 -TLSv1.2\n"}),
+            ("TLSv1.2", {"a.js": "tls.connect({ minVersion: 'TLSv1' });\n"}),
+            ("TLSv1.2", {"a.js": "tls.connect({ secureProtocol: 'TLSv1_2_method' });\n"}),
+            ("TLSv1.2", {"a.php": "<?php curl_setopt($c, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);\n"}),
+            ("tls1.3", {"Caddyfile": "tls {\n  protocols tls1.2 tls1.3\n}\n"}),
+            ("X25519", {"nginx/s.conf": "ssl_ecdh_curve X25519MLKEM768;\n"}),
+            ("SHA-3", {"a.js": "crypto.createHash('sha3-224');\n"}),
+            ("SHA-256", {"a.js": "jwt.sign(p, k, { algorithm: 'HS256' });\n"}),
+            ("TLS 1.2", {"a.js": "tls.connect({ minVersion: 'TLSv1.2' });\n"}),
+            ("HMAC-SHA-256", {"a.js": "crypto.createHmac('sha256', k);\n"}),
+        ]
+        for term, files in cases:
+            out = self._search(files, term)
+            self.assertTrue(out["findings"] + out["inventory"], (term, files))
+
+    def test_search_does_not_over_match(self):
+        cases = [
+            ("P-256", {"a.php": "<?php sodium_crypto_box($m, $n, $kp);\n"}),
+            ("SHA-384", {"a.js": "crypto.createHash('sha256');\n"}),
+            ("aes-128-ecb", {"a.js": "crypto.createCipheriv('aes-256-gcm', k, iv);\n"}),
+            ("X25519", {"nginx/s.conf": "ssl_ecdh_curve prime256v1;\n"}),
+        ]
+        for term, files in cases:
+            out = self._search(files, term)
+            self.assertEqual(out["findings"] + out["inventory"], [], (term, files))
+            self.assertEqual(out["filter_absent"], [term])
+
+    def test_more_inputs_are_reported_incomplete(self):
+        for files in ({"a.php": "<?php openssl_sign($d, $s, $k);\n"},
+                      {"c.pem": "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n"}):
+            e = self._project(files)
+            code, scan = e.json("scan", "--repo", e.repo)
+            self.assertEqual(scan["status"], "INCOMPLETE", files)
+        e = self._project({"real.conf": "ssl_protocols TLSv1.2;\n"})
+        os.makedirs(os.path.join(e.repo, "nginx"))
+        os.symlink(os.path.join(e.repo, "real.conf"), os.path.join(e.repo, "nginx", "site.conf"))
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertTrue(any("symlink" in r for r in scan["incomplete"]))
+
+    def test_malformed_and_unreadable_lockfiles_do_not_crash(self):
+        e = self._project({"package.json": json.dumps({"name": "x", "engines": {"node": 22}, "dependencies": {"a": "1"}}),
+                           "composer.json": json.dumps({"config": "bad", "require": {"php": 8.3}})})
+        with open(os.path.join(e.repo, "package-lock.json"), "wb") as f:
+            f.write(b"\xff\xfe\x00invalid")
+        os.symlink("nonexistent.lock", os.path.join(e.repo, "yarn.lock"))
+        code, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("package-lock.json" in r for r in scan["incomplete"]))
+
+    def test_regex_character_classes_do_not_hide_code(self):
+        e = self._project({"a.js": "const re1 = /[/*]/;\nconst h = crypto.createHash('sha1');\nconst re2 = /[*/]/;\n",
+                           "b.js": "const re = /[//]/; crypto.createHash('md5');\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(sorted(f["algorithm"] for f in scan["findings"]), ["MD5", "SHA-1"])
+
+    def test_more_apis_are_found(self):
+        e = self._project({
+            "a.js": "crypto.subtle.digest('SHA-1', d);\ncrypto.pbkdf2Sync(p, s, 1000, 32, 'sha1');\n"
+                    "crypto.hkdfSync('md5', k, s, i, 32);\nk = crypto.subtle.generateKey({ name: 'ecdsa', namedCurve: 'P-384' }, true, ['sign']);\n",
+            "b.php": "<?php\nMD5($x);\nopenssl_encrypt(trim(json_encode($a)), 'des-ede3-cbc', $k);\nopenssl_digest($d, 'sha1');\n"
+                     "$s = STREAM_CRYPTO_METHOD_TLS_CLIENT;\n",
+            "nginx/s.conf": "ssl_ecdh_curve 'X25519:prime256v1';\n",
+            "id.pub": "# deploy key\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExample deploy\n",
+            "authorized_keys": "command=\"x\" ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQExampleExampleExample user\n",
+        })
+        _, scan = e.json("scan", "--repo", e.repo)
+        got = sorted((f["file"], f["algorithm"]) for f in scan["findings"])
+        for want in [("a.js", "SHA-1"), ("a.js", "SHA-1"), ("a.js", "MD5"), ("a.js", "ECDSA"), ("b.php", "MD5"),
+                     ("b.php", "TDEA"), ("b.php", "SHA-1"), ("b.php", "TLS<1.3"), ("nginx/s.conf", "ECDH"),
+                     ("id.pub", "EdDSA"), ("authorized_keys", "RSA")]:
+            self.assertIn(want, got)
+
+    def test_false_positives_from_review(self):
+        e = self._project({
+            "a.js": "switch (x) { case 1:// crypto.createHash('md5')\n}\nconst model = 'ES256';\n",
+            "b.php": "<?PHP\n// md5($x);\n$obj -> md5($x);\nfunction &md5($x) {}\n",
+        })
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(scan["findings"], [])
+
+    def test_hybrid_group_listed_second_is_not_preferred(self):
+        e = self._project({"nginx/s.conf": "ssl_ecdh_curve prime256v1:X25519MLKEM768;\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual([f["algorithm"] for f in scan["findings"]], ["ECDH"])
+
+    def test_unknown_key_plan_does_not_suggest_usage(self):
+        e = self._project({"a.php": "<?php openssl_sign($d, $s, $k);\n"})
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertNotIn("--usage", plans[0]["why"])
+
+    def test_allow_file_with_dot_prefix_and_traversal(self):
+        e = self._project({"src/a.js": "crypto.createHash('sha1');\n", "src/t.js": "// t\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = scan["findings"][0]["id"]
+        code, out = e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration", "--allow-file", "src/../../x.txt")
+        self.assertEqual(code, 3)
+        e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration", "--allow-file", "./src/t.js")
+        e.edit("src/a.js", "'sha1'", "'sha256'")
+        e.edit("src/t.js", "// t", "// t2")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+
+    def test_version_ranges_are_not_pinned(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        with open(os.path.join(tmp, "package.json"), "w") as f:
+            json.dump({"engines": {"node": "22.11.0-24.0.0"}}, f)
+        self.assertFalse(runtimes.declared(tmp, ["package.json"])["node"][0]["pinned"])
+
+    def test_sha1_signed_certificate_is_disallowed(self):
+        from ciphersweep import inventory
+        f = inventory._finding("c.crt", 1, "certificate", "cert-signature-hash", "SHA-1", "signature", "x", "SHA-1")
+        self.assertEqual(f["class"], "disallowed")
+
+
+class AntigravityRound2Test(unittest.TestCase):
+    """Findings from the second Antigravity review, 2026-12-03."""
+
+    _project = ReviewRegressionTest._project
+    _approve_first = ReviewRegressionTest._approve_first
+
+    def test_two_migrations_in_one_file_both_stay_migrated(self):
+        e = self._project({"lib/a.php": "<?php\n$a = md5($x);\n$b = hash_hmac('sha1', $x, $k);\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        ids = {f["algorithm"]: f["id"] for f in scan["findings"]}
+        e.run("plan", "--repo", e.repo, "--fix", ids["HMAC-SHA-1"], "--approve", "migration")
+        e.edit("lib/a.php", "hash_hmac('sha1'", "hash_hmac('sha256'")
+        self.assertEqual(e.json("check", ids["HMAC-SHA-1"], "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        e.run("plan", "--repo", e.repo, "--fix", ids["MD5"], "--approve", "migration")
+        e.edit("lib/a.php", "md5($x)", "hash('sha256', $x)")
+        self.assertEqual(e.json("check", ids["MD5"], "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        _, out = e.run("report", "--repo", e.repo)
+        self.assertIn("Migrated (scope check, rescan and tests passed): 2.", out)
+        code, out = e.run("check", ids["HMAC-SHA-1"], "--repo", e.repo, "--tests", "pass")
+        self.assertEqual(code, 3)
+        self.assertIn("result stands", out)
+        # Undo the second change by hand: the file now matches neither check,
+        # so both results are stale, and re-checking is allowed again.
+        e.edit("lib/a.php", "hash('sha256', $x)", "md5($x)")
+        _, out = e.run("report", "--repo", e.repo)
+        self.assertIn("Migrated (scope check, rescan and tests passed): 0.", out)
+        self.assertEqual(e.json("check", ids["HMAC-SHA-1"], "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+
+    def test_decryption_is_never_a_migration_and_deleting_a_file_fails(self):
+        e = self._project({"a.php": "<?php\n$p = openssl_decrypt($d, 'des-cbc', $k);\n"})
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual(plans[0]["status"], "inventory only")
+        e2 = self._project({"a.js": "crypto.createHash('sha1');\n"})
+        fid, _, _ = self._approve_first(e2, "SHA-1")
+        os.unlink(os.path.join(e2.repo, "a.js"))
+        self.assertEqual(e2.json("check", fid, "--repo", e2.repo, "--tests", "pass")[1]["status"], "file_deleted")
+
+    def test_facet_precision(self):
+        S = AntigravityReviewTest._search
+        self.assertEqual(S(self, {"a.js": "jwt.sign(p, k, { algorithm: 'ES256K' });\n"}, "P-256")["findings"], [])
+        self.assertTrue(S(self, {"a.js": "jwt.sign(p, k, { algorithm: 'ES256K' });\n"}, "secp256k1")["findings"])
+        self.assertEqual(S(self, {"a.js": "crypto.createCipheriv('aes-128-cbc', k, iv);\n"}, "AES-256-GCM")["inventory"], [])
+        self.assertTrue(S(self, {"a.js": "crypto.createCipheriv('aes-256-gcm', k, iv);\n"}, "GCM")["inventory"])
+        self.assertTrue(S(self, {"a.js": "crypto.createHash('sha256');\n"}, "SHA-2")["inventory"])
+        self.assertTrue(S(self, {"a.js": "crypto.createSign('RSA-SHA1');\n"}, "SHA-1")["findings"])
+        from ciphersweep import facets
+        f = {"algorithm": "ML-DSA", "usage": "signature", "token": "ML-DSA", "sig_algo": "ML-DSA"}
+        self.assertNotIn("DSA", facets.of_finding(f))
+
+    def test_concatenated_or_template_arguments_are_dynamic(self):
+        e = self._project({"a.js": "crypto.createHash(`${alg}`);\ncrypto.createHash('' + 'sha1');\n",
+                           "b.php": "<?php hash('' . 'md5', $x); openssl_encrypt($d, '' . 'des-ede3-cbc', $k);\n"})
+        code, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual((code, len([f for f in scan["findings"] if f["algorithm"] == "dynamic"])), (2, 4))
+
+    def test_unread_pkcs8_key_is_incomplete(self):
+        e = self._project({"deploy.key": "-----BEGIN PRIVATE KEY-----\nTm90IGEga2V5\n-----END PRIVATE KEY-----\n"})
+        code, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(code, 2)
+        self.assertTrue(any("private key file" in r for r in scan["incomplete"]))
+
+    def test_site_groups_and_forge_gcm(self):
+        e = self._project({"a.php": "<?php\n$c = mcrypt_encrypt(MCRYPT_TRIPLEDES, $k, $d, 'cbc');\n"})
+        fid, _, _ = self._approve_first(e, "TDEA")
+        e.edit("a.php", "mcrypt_encrypt(MCRYPT_TRIPLEDES, $k, $d, 'cbc')", "openssl_encrypt($d, 'aes-256-gcm', $k, 0, $iv, $tag)")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        e = self._project({"a.js": "const c = forge.cipher.createCipher('3DES-CBC', key);\n"})
+        fid, _, _ = self._approve_first(e, "TDEA")
+        e.edit("a.js", "'3DES-CBC'", "'AES-GCM'")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        e = self._project({"a.php": "<?php\n$h = openssl_digest($d, 'sha1');\n"})
+        fid, _, _ = self._approve_first(e, "SHA-1")
+        e.edit("a.php", "openssl_digest($d, 'sha1')", "hash('sha256', $d)")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+
+
+class AntigravityRound3Test(unittest.TestCase):
+    """Nits from the third Antigravity review, 2026-12-03."""
+
+    _project = ReviewRegressionTest._project
+
+    def test_an_expression_starting_with_a_literal_is_dynamic(self):
+        hits, _ = patterns.scan_text("crypto.createHash('sha256'.replace('256', '1'));\n", "js")
+        self.assertEqual([h[2] for h in hits], ["dynamic"])
+        hits, _ = patterns.scan_text("<?php hash('sha256' ? 'md5' : 'sha256', $x);\n", "php")
+        self.assertEqual([h[2] for h in hits], ["dynamic"])
+
+    def test_ml_dsa_parameter_sets_are_searchable(self):
+        out = AntigravityReviewTest._search(self, {"a.js": "crypto.generateKeyPairSync('ml-dsa-65');\n"}, "ML-DSA-44")
+        self.assertEqual(out["inventory"], [])
+        out = AntigravityReviewTest._search(self, {"a.js": "crypto.generateKeyPairSync('ml-dsa-65');\n"}, "ML-DSA-65")
+        self.assertEqual(len(out["inventory"]), 1)
+
+
+class WorkflowOrderTest(unittest.TestCase):
+    """Plans approved before either is applied, and the loop inside git."""
+
+    _project = ReviewRegressionTest._project
+
+    def test_two_plans_approved_up_front_in_different_files(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\n", "b.js": "crypto.createHash('md5');\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        ids = {f["algorithm"]: f["id"] for f in scan["findings"]}
+        e.run("plan", "--repo", e.repo, "--fix", ids["SHA-1"], "--approve", "migration")
+        e.run("plan", "--repo", e.repo, "--fix", ids["MD5"], "--approve", "migration")
+        e.edit("b.js", "'md5'", "'sha256'")
+        self.assertEqual(e.json("check", ids["MD5"], "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        e.edit("a.js", "'sha1'", "'sha256'")
+        self.assertEqual(e.json("check", ids["SHA-1"], "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        e.edit("b.js", "'sha256'", "'sha384'")   # a change no kept fix recorded is still outside the plan
+        self.assertEqual(e.json("check", ids["SHA-1"], "--repo", e.repo, "--tests", "pass")[1]["status"], "out_of_scope")
+
+    def test_two_plans_approved_up_front_in_the_same_file_must_be_replanned(self):
+        e = self._project({"a.js": "crypto.createHash('sha1');\ncrypto.createHash('md5');\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        ids = {f["algorithm"]: f["id"] for f in scan["findings"]}
+        e.run("plan", "--repo", e.repo, "--fix", ids["SHA-1"], "--approve", "migration")
+        e.run("plan", "--repo", e.repo, "--fix", ids["MD5"], "--approve", "migration")
+        e.edit("a.js", "'md5'", "'sha256'")
+        self.assertEqual(e.json("check", ids["MD5"], "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        e.edit("a.js", "'sha1'", "'sha512'")
+        code, out = e.run("check", ids["SHA-1"], "--repo", e.repo, "--tests", "pass")
+        self.assertEqual(code, 3)
+        self.assertIn("--approve migration again", out)
+
+    @unittest.skipUnless(shutil.which("git"), "git not installed")
+    def test_full_loop_inside_a_git_repository(self):
+        e = Env("app")
+        self.addCleanup(e.close)
+
+        def git(*args):
+            subprocess.run(["git", "-C", e.repo, "-c", "user.email=t@example.invalid", "-c", "user.name=t", *args],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        git("init", "-q")
+        with open(os.path.join(e.repo, ".gitignore"), "w") as f:
+            f.write("ignored.js\n")
+        os.makedirs(os.path.join(e.repo, "test"))
+        with open(os.path.join(e.repo, "test", "tokens.test.js"), "w") as f:
+            f.write("// expects sha1\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "fixture")
+        with open(os.path.join(e.repo, "ignored.js"), "w") as f:
+            f.write("crypto.createHash('md5');\n")
+        with open(os.path.join(e.repo, "untracked.js"), "w") as f:
+            f.write("crypto.createHash('md5');\n")
+        _, scan = e.json("scan", "--repo", e.repo)
+        files = {f["file"] for f in scan["findings"]}
+        self.assertIn("untracked.js", files)
+        self.assertNotIn("ignored.js", files)
+        fid = [f for f in scan["findings"] if f["algorithm"] == "SHA-1" and f["file"] == "src/tokens.js"][0]["id"]
+        e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration", "--allow-file", "test/tokens.test.js")
+        e.edit("src/tokens.js", "createHash('sha1')", "createHash('sha256')")
+        e.edit("test/tokens.test.js", "sha1", "sha256")
+        with open(os.path.join(e.repo, "ignored.js"), "a") as f:
+            f.write("// ignored files are not the project\n")
+        self.assertEqual(e.json("check", fid, "--repo", e.repo, "--tests", "pass")[1]["status"], "migrated")
+        e.edit("src/server.js", "minVersion: 'TLSv1.2'", "minVersion: 'TLSv1.3'")
+        code, res = e.json("check", fid, "--repo", e.repo)
+        self.assertEqual((code, res["status"]), (1, "out_of_scope"))
+        code, out = e.run("revert", fid, "--repo", e.repo, "--reason", "scope")
+        self.assertIn("git checkout -- src/server.js", out)
+        with open(os.path.join(e.repo, "src", "tokens.js")) as f:
+            self.assertIn("createHash('sha1')", f.read())
+
+
+class UnitTest(unittest.TestCase):
+    def test_hash_names(self):
+        self.assertEqual(rules.hash_algo("sha1"), "SHA-1")
+        self.assertEqual(rules.hash_algo("SHA-512/224"), "SHA-224")
+        self.assertEqual(rules.hash_algo("sha3-256"), "SHA-3")
+        self.assertIsNone(rules.hash_algo("whirlpool"))
+
+    def test_cipher_names(self):
+        self.assertEqual(rules.cipher_algo("aes-256-gcm"), "AES")
+        self.assertEqual(rules.cipher_algo("aes-128-ecb"), "ECB")
+        self.assertEqual(rules.cipher_algo("des-ede3-cbc"), "TDEA")
+        self.assertEqual(rules.cipher_algo("des-cbc"), "DES")
+
+    def test_tls_groups(self):
+        self.assertEqual(rules.group_algo("X25519MLKEM768"), "HYBRID-KEM")
+        self.assertEqual(rules.group_algo("prime256v1"), "ECDH")
+        self.assertEqual(rules.group_algo("ffdhe2048"), "DH")
+
+    def test_php_function_definitions_and_methods_are_not_calls(self):
+        src = "<?php\nfunction md5($x) {}\n$o->sha1('x');\nFoo::md5('y');\n$md5 = 1;\nreturn \\md5($v);\n"
+        hits = patterns.scan_text(src, "php")[0]
+        self.assertEqual([(h[2], h[1]) for h in hits], [("MD5", 6)])
+
+    def test_apostrophes_in_markup_do_not_hide_code(self):
+        php = "<p>Don't</p>\n<?php $g = 'src/*.php'; echo md5($x); ?>\n<p>it's</p>\n<?php sha1($y);\n"
+        self.assertEqual([h[2] for h in patterns.scan_text(php, "php")[0]], ["MD5", "SHA-1"])
+        jsx = "const A = () => <p>Don't worry</p>;\nconst g = 'src/*.js';\ncrypto.createHash('sha1');\n"
+        self.assertEqual([h[2] for h in patterns.scan_text(jsx, "js")[0]], ["SHA-1"])
+
+    def test_unterminated_comment_scans_raw_text_and_warns(self):
+        hits, warning = patterns.scan_text("/* never closed\ncrypto.createHash('md5');\n", "js")
+        self.assertEqual([h[2] for h in hits], ["MD5"])
+        self.assertIn("comments were scanned too", warning)
+
+    def test_one_call_one_finding(self):
+        src = "forge.cipher.createCipher('AES-CBC', key);\n"
+        self.assertEqual([h[0] for h in patterns.scan_text(src, "js")[0]], ["forge-cipher"])
+
+    def test_url_is_not_a_comment(self):
+        src = "const u = 'https://x'; const h = crypto.createHash('md5');\n"
+        self.assertEqual([h[2] for h in patterns.scan_text(src, "js")[0]], ["MD5"])
+
+    def test_apache_protocol_arithmetic(self):
+        from ciphersweep import configs
+        hits = configs.scan_text("SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1 -TLSv1.2\n")
+        self.assertEqual(hits[0][2], "TLS1.3")
+        hits = configs.scan_text("SSLProtocol all -SSLv3\n")
+        self.assertEqual(hits[0][2], "TLS<1.3")
+
+    def test_unparseable_pem_is_reported_not_crashed(self):
+        items = keys.scan_text("-----BEGIN CERTIFICATE-----\nnot base64!!\n-----END CERTIFICATE-----\n")
+        self.assertEqual(items[0]["kind"], "unparsed-pem")
+
+    def test_runtime_match_levels(self):
+        decl = {"node": [{"source": "x", "version": "22.11.0", "pinned": True}], "php": []}
+        pr = {"node": {"version": "22.11.0", "local": True, "caps": {}}}
+        self.assertEqual(runtimes.match("node", decl, pr["node"]), "exact")
+        self.assertEqual(runtimes.match("node", decl, {"version": "22.3.0", "local": True}), "different")
+        line = {"node": [{"source": "Dockerfile", "version": "22", "pinned": False}]}
+        self.assertEqual(runtimes.match("node", line, {"version": "22.11.0", "local": True}), "unpinned")
+        self.assertEqual(runtimes.match("node", decl, {"version": "20.1.0", "local": True}), "different")
+        self.assertEqual(runtimes.match("node", {"node": [{"version": ">=18"}]}, {"version": "22.1.0", "local": True}),
+                         "unpinned")
+        self.assertEqual(runtimes.match("node", decl, {"version": "20.1.0", "local": False, "command": "c"}), "probed")
+
+
+class SharedCodeTest(unittest.TestCase):
+    def test_lockfile_parser_matches_security_sweep(self):
+        """cipher-sweep is installed on its own, so it carries a copy of the
+        lockfile parser. The copies must not drift."""
+        for name in ("lockfiles.py", "miniyaml.py"):
+            a = os.path.join(ROOT, "skills", "security-sweep", "scripts", "sweep", name)
+            b = os.path.join(SCRIPTS, "ciphersweep", name)
+            self.assertTrue(filecmp.cmp(a, b, shallow=False), "%s differs between the two skills" % name)
+
+    def test_rules_json_is_consistent(self):
+        r = rules.load()
+        classes = set(r["classes"])
+        for name, a in r["algorithms"].items():
+            self.assertIn(a["class"], classes, name)
+            self.assertTrue(a["ref"], name)
+        for usage in ("hash", "mac", "encryption", "protocol", "key-establishment", "signature"):
+            self.assertIn(usage, r["migrations"])
+
+    def test_script_runs_as_a_program(self):
+        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "cipher_sweep.py"), "--version"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn(b"cipher-sweep", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -51,10 +51,14 @@ def _has_deps(manifest_path, kind):
         data = read_json(manifest_path)
     except (ValueError, OSError):
         return True  # unreadable: treat as something we must check
+    if not isinstance(data, dict):
+        return True  # not a manifest object: treat as something we must check
     if kind == "node":
         return any(data.get(k) for k in ("dependencies", "devDependencies", "optionalDependencies"))
-    req = dict(data.get("require") or {})
-    req.update(data.get("require-dev") or {})
+    req = {}
+    for k in ("require", "require-dev"):
+        if isinstance(data.get(k), dict):
+            req.update(data[k])
     return any("/" in k for k in req)
 
 
@@ -64,9 +68,10 @@ def _declares_workspaces(dirpath):
         return True
     if os.path.exists(pj):
         try:
-            return bool(read_json(pj).get("workspaces"))
+            data = read_json(pj)
         except (ValueError, OSError):
             return False
+        return isinstance(data, dict) and bool(data.get("workspaces"))
     return False
 
 
@@ -117,8 +122,11 @@ def _manager(repo, rel):
     base = os.path.basename(rel)
     m = LOCKFILES[base]
     if m == "yarn":
-        with open(os.path.join(repo, rel), "rb") as f:
-            head = f.read(4096).decode("utf-8", "replace")
+        try:
+            with open(os.path.join(repo, rel), "rb") as f:
+                head = f.read(4096).decode("utf-8", "replace")
+        except OSError:
+            return "yarn-classic"  # unreadable (e.g. a dangling symlink): parsing it reports the error
         return "yarn-berry" if "__metadata:" in head else "yarn-classic"
     return m
 
@@ -126,8 +134,8 @@ def _manager(repo, rel):
 def parse(manager, content, manifest=None):
     """Parse lockfile bytes. `manifest` is the parsed package.json/composer.json
     (or None) and is used to mark direct dependencies."""
-    text = content.decode("utf-8") if isinstance(content, bytes) else content
     try:
+        text = content.decode("utf-8") if isinstance(content, bytes) else content
         if manager == "npm":
             return _parse_npm(json.loads(text), manifest)
         if manager == "composer":
@@ -138,7 +146,7 @@ def parse(manager, content, manifest=None):
             return _parse_yarn_berry(text, manifest)
         if manager == "pnpm":
             return _parse_pnpm(text, manifest)
-    except (ValueError, KeyError, TypeError, AttributeError) as e:
+    except (ValueError, KeyError, TypeError, AttributeError) as e:  # UnicodeDecodeError is a ValueError
         raise LockfileError("cannot parse %s lockfile: %s" % (manager, e))
     raise LockfileError("unknown manager %s" % manager)
 
