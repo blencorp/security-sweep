@@ -133,6 +133,11 @@ def final_markdown(scan, fixes):
     out = ["# cipher-sweep report: %s" % os.path.basename(scan["repo"].rstrip("/")), "", _status_line(scan), ""]
     records = {(rec["plan"]["id"], rec["plan"]["key"]): (rec, res) for _, rec, res in fixes}
     current = {(x["id"], x["key"]) for x in scan["findings"]}
+    # IDs are renumbered by every scan. A record belongs to a finding of this
+    # scan only when it was planned from this scan; otherwise an identical use
+    # left in the same file (same ID and key) would inherit an earlier
+    # migration's outcome.
+    mine = {k: v for k, v in records.items() if v[0].get("scan_at") == scan.get("generated_at")}
 
     def outcome(res):
         st = (res or {}).get("status") or "planned, not checked"
@@ -144,12 +149,12 @@ def final_markdown(scan, fixes):
 
     rows = []
     for x in scan["findings"]:
-        rec_res = records.get((x["id"], x["key"]))
+        rec_res = mine.get((x["id"], x["key"]))
         st = outcome(rec_res[1]) if rec_res else "not attempted"
         rows.append("| %s | %s | %s | %s | %s |" % (x["id"], _md(x["algorithm"]), x["usage"], _md(_where(x)), _md(st)))
     if rows:
         out += ["| ID | Algorithm | Use | Where | Outcome |", "| --- | --- | --- | --- | --- |"] + rows + [""]
-    earlier = [(rec, res) for k, (rec, res) in sorted(records.items()) if k not in current]
+    earlier = [(rec, res) for k, (rec, res) in sorted(records.items()) if k not in current or k not in mine]
     if earlier:
         out += ["Changes planned from an earlier scan (IDs are from that scan):", "",
                 "| ID | Algorithm | Where | Outcome |", "| --- | --- | --- | --- |"]

@@ -42,6 +42,8 @@ Each use carries normalised names: the rule (`ECDH`), and the parameters its cod
 
 npm, pnpm, Yarn and Composer lockfiles are checked for known cryptography libraries (the list is in `rules.json`). They are context: cipher-sweep does not look inside them.
 
+Directories named `node_modules` or `vendor`, and git-ignored files, are never scanned, even when git tracks them. First-party code kept in a directory with one of those names (for example `lib/vendor/Crypto.php`) is not seen, and the scan does not list it under Not covered.
+
 ## Not scanned (makes the result INCOMPLETE)
 
 - Other languages: Python, Go, Java, Kotlin, Ruby, C#, Rust, Swift, C/C++, Scala, Elixir, Dart, Objective-C, Perl, Lua, shell, PowerShell

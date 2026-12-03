@@ -1164,6 +1164,64 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(runtimes.match("node", decl, {"version": "20.1.0", "local": False, "command": "c"}), "probed")
 
 
+class SecondReviewRegressionTest(unittest.TestCase):
+    def _project(self, files):
+        e = Env("decoy")
+        self.addCleanup(e.close)
+        for d in ("src", "lib"):
+            shutil.rmtree(os.path.join(e.repo, d))
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(e.repo, rel)) or e.repo, exist_ok=True)
+            with open(os.path.join(e.repo, rel), "w") as f:
+                f.write(text)
+        return e
+
+    def test_evidence_never_holds_a_literal_argument(self):
+        hits, _ = patterns.scan_text("crypto.pbkdf2Sync('hunter2-secret', salt, 1000, 32, 'sha1');\n", "js")
+        self.assertEqual([h[4] for h in hits], ["pbkdf2Sync(..., 'sha1'"])
+        hits, _ = patterns.scan_text("<?php\nopenssl_encrypt('secret data', 'aes-128-ecb', $k);\n", "php")
+        self.assertNotIn("secret", hits[0][4])
+
+    def test_a_weak_hash_nested_in_a_call_is_still_found(self):
+        hits, _ = patterns.scan_text("<?php\n$c = openssl_encrypt(md5($x), 'aes-128-ecb', $k);\n", "php")
+        self.assertEqual(sorted(h[2] for h in hits), ["ECB", "MD5"])
+        hits, _ = patterns.scan_text("crypto.pbkdf2Sync(crypto.createHash('md5').update(x).digest('hex'), s, 1, 32, 'sha256');\n", "js")
+        self.assertEqual(sorted(h[2] for h in hits), ["MD5", "SHA-256"])
+
+    def test_dynamic_hmac_is_a_mac(self):
+        hits, _ = patterns.scan_text("<?php\n$m = hash_hmac($algo, $d, $k);\n", "php")
+        self.assertEqual([(h[0], h[2], h[3]) for h in hits], [("php-hmac-dynamic", "dynamic", "mac")])
+
+    def test_ssh_public_key_plans_as_inventory_only(self):
+        e = self._project({"id_rsa.pub": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQExampleExampleExample me@host\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = scan["findings"][0]["id"]
+        code, out = e.run("plan", "--repo", e.repo, "--fix", fid)
+        self.assertEqual(code, 0, out)
+        self.assertIn("inventory only", out)
+
+    def test_usage_override_only_for_undetermined_findings(self):
+        e = self._project({"a.js": "crypto.createHash('md5');\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        code, out = e.run("plan", "--repo", e.repo, "--fix", scan["findings"][0]["id"], "--usage", "signature")
+        self.assertEqual(code, 3)
+        self.assertIn("--usage is only for", out)
+
+    def test_report_does_not_credit_a_later_identical_use_with_an_earlier_migration(self):
+        e = self._project({"a.js": "crypto.createHash('md5');\ncrypto.createHash('md5');\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = scan["findings"][0]["id"]
+        e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration")
+        e.edit("a.js", "createHash('md5')", "createHash('sha256')")
+        self.assertEqual(e.run("check", fid, "--repo", e.repo, "--tests", "pass")[0], 0)
+        e.env["CIPHER_SWEEP_NOW"] = "2026-12-03T00:00:01Z"
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(scan["findings"][0]["id"], fid)
+        _, report = e.run("report", "--repo", e.repo)
+        row = [l for l in report.splitlines() if l.startswith("| %s |" % fid) and "a.js" in l][0]
+        self.assertIn("not attempted", row)
+
+
 class SharedCodeTest(unittest.TestCase):
     def test_lockfile_parser_matches_security_sweep(self):
         """cipher-sweep is installed on its own, so it carries a copy of the

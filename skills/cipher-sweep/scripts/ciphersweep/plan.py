@@ -116,6 +116,8 @@ def _readiness(rt, cap, decl, probes):
 
 def plan_one(f, scan, usage=None):
     """-> plan dict for one finding."""
+    if usage and usage != f["usage"] and f["usage"] != "undetermined":
+        raise ValueError("--usage is only for findings whose use the code does not show; %s is a %s use" % (f["id"], f["usage"]))
     usage = usage or f["usage"]
     p = {"id": f["id"], "key": f["key"], "file": f["file"], "line": f["line"], "algorithm": f["algorithm"],
          "usage": usage, "class": f["class"], "evidence": f["evidence"], "footprint": [f["file"]]}

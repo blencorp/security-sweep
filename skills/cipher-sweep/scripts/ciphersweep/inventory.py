@@ -301,7 +301,8 @@ def rescan_files(repo, rels, with_warnings=False):
         if os.path.basename(rel.lower()) == "caddyfile":
             for pid, line, algo, usage, ev, tok in configs.scan_caddy(text):
                 out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
-        if "-----BEGIN " in text:
+        low = rel.lower()
+        if "-----BEGIN " in text or low.endswith(".pub") or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             out.extend(_key_findings(rel, keys.scan_text(text)))
     return (out, warnings) if with_warnings else out
 

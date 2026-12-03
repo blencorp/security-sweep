@@ -102,11 +102,10 @@ def check(repo, run_dir, scan, fid, tests=None):
         return res
     inside, outside = scope(repo, rec, run_dir)
     deleted = [c["path"] for c in inside if c["change"] == "deleted"]
-    after = inventory.rescan_files(repo, p["footprint"])
+    after, rescan_warnings = inventory.rescan_files(repo, p["footprint"], with_warnings=True)
     before = Counter(rec["before_counts"])
     now = Counter(x["key"] for x in after)
     target_delta = before[p["key"]] - now[p["key"]]
-    _, rescan_warnings = inventory.rescan_files(repo, p["footprint"], with_warnings=True)
     others_gone = sorted(k for k in before if k != p["key"] and now[k] < before[k])
     attention = {x["key"]: x for x in after if rules.needs_attention(x["class"])}
     # Reading old data with the old algorithm (legacy use) is part of a

@@ -273,8 +273,10 @@ _p("jwt-alg", BOTH, Q + r"((?:RS|PS|ES)(?:256|384|512)|ES256K|EdDSA|HS(?:256|384
 _p("php-hash-fn", PHP, r"(?<![\w$>:])(md5|sha1|md5_file|sha1_file)\s*\(", "phpfn", 1, flags=re.I)
 _p("php-hash", PHP, r"(?<![\w$>:])hash(?:_file|_init|_pbkdf2)?\s*\(\s*(['\"])([\w/,-]+)\1" + r"(?=\s*[,)])", "hash", 2, flags=re.I)
 _p("php-hmac", PHP, r"(?<![\w$>:])hash_hmac(?:_file)?\s*\(\s*(['\"])([\w/,-]+)\1" + r"(?=\s*[,)])", "mac", 2, flags=re.I)
-_p("php-hash-dynamic", PHP, r"(?<![\w$>:])hash(?:_hmac|_file|_init|_pbkdf2)?\s*\(\s*(?!(['\"])[\w/,-]+\1\s*[,)])", "dynamic",
+_p("php-hash-dynamic", PHP, r"(?<![\w$>:])hash(?:_file|_init|_pbkdf2)?\s*\(\s*(?!(['\"])[\w/,-]+\1\s*[,)])", "dynamic",
    usage="hash", flags=re.I)
+_p("php-hmac-dynamic", PHP, r"(?<![\w$>:])hash_hmac(?:_file)?\s*\(\s*(?!(['\"])[\w/,-]+\1\s*[,)])", "dynamic",
+   usage="mac", flags=re.I)
 _p("php-digest", PHP, r"\bopenssl_digest\s*\(" + r"(?:[^,()]|\((?:[^()]|\([^()]*\))*\))*,\s*(['\"])([\w/-]+)\1", "hash", 2, flags=re.I)
 _p("php-keytype", PHP, r"\bOPENSSL_KEYTYPE_(RSA|DSA|DH|EC|X25519|ED25519|X448|ED448)\b", "keytype", 1)
 _p("php-sign", PHP, r"\bopenssl_(?:sign|verify)\s*\(", "fixed", algo="UNKNOWN-PUBLIC-KEY", usage="signature")
@@ -437,6 +439,24 @@ def _rule(kind, m, p):
     return None, None
 
 
+# Patterns whose match spans the call's leading arguments (to reach the
+# algorithm literal). Their arguments may hold a secret (a literal password)
+# or another call that is a finding of its own.
+_NESTED = ("node-kdf-hash", "php-digest", "php-cipher", "php-cipher-dynamic")
+
+
+def _evidence(p, m):
+    ev = re.sub(r"\s+", " ", m.group(0)).strip()
+    if p["id"] in _NESTED and p["group"]:
+        head, _, rest = ev.partition("(")
+        cut = m.start(p["group"]) - m.start()
+        lit = m.group(0)[cut - 1:] if cut > 0 else ""
+        prefix = m.group(0)[len(m.group(0).split("(", 1)[0]) + 1:cut - 1]
+        if re.search(r"['\"`]", prefix):
+            ev = re.sub(r"\s+", " ", "%s(..., %s" % (head, lit)).strip()
+    return ev[:80]
+
+
 def scan_text(text, lang):
     """-> ([(pattern_id, line, algo, usage, evidence, token)], warning or None)"""
     clean, ok, spans = strip_comments(text, lang)
@@ -452,7 +472,7 @@ def scan_text(text, lang):
         if lang not in p["langs"]:
             continue
         for m in p["re"].finditer(clean):
-            if p["id"] in ("php-hash-fn", "php-hash", "php-hmac", "php-hash-dynamic"):
+            if p["id"] in ("php-hash-fn", "php-hash", "php-hmac", "php-hash-dynamic", "php-hmac-dynamic"):
                 before = clean[max(0, m.start() - 30):m.start()]
                 if re.search(r"(?i)function\s+&?\s*$", before) or re.search(r"(->|::|\$)\s*$", before):
                     continue  # a definition, a method or a variable, not the built-in
@@ -463,7 +483,7 @@ def scan_text(text, lang):
             a, u = _rule(p["kind"], m, p)
             if not a:
                 continue
-            ev = re.sub(r"\s+", " ", m.group(0)).strip()[:80]
+            ev = _evidence(p, m)
             tok = m.group(p["group"]) if p["group"] else None
             if p["kind"] in ("tlsmin", "tlsmax", "tlsmethod", "curltls"):
                 tok = tls_enabled(p["kind"], m, p["group"])
@@ -484,7 +504,8 @@ def scan_text(text, lang):
                 cm = re.search(r"\bnamedCurve\s*:\s*['\"`]([\w-]+)['\"`]", obj)
                 if cm:
                     tok = "%s:%s" % (tok, cm.group(1))
-            cands.append((m.start(), -(m.end() - m.start()), order, m.end(), (p["id"], a, u, ev, tok)))
+            end = m.start() + m.group(0).index("(") + 1 if p["id"] in _NESTED else m.end()
+            cands.append((m.start(), -(m.end() - m.start()), order, end, (p["id"], a, u, ev, tok)))
     # One call, one finding: 'forge.cipher.createCipher(...)' also matches the
     # Node pattern for 'createCipher(...)'. The longest match wins.
     cands.sort()

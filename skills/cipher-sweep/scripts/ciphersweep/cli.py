@@ -17,7 +17,7 @@ def _print(text):
 def dispatch(args):
     try:
         return globals()["cmd_" + args.command](args)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         sys.stderr.write("error: %s\n" % e)
         return 3
 
@@ -116,7 +116,7 @@ def cmd_check(args):
         for w in res.get("rescan_warnings") or []:
             _print("  rescan: %s" % w)
         for k in res.get("also_removed") or []:
-            _print("  also removed: %s" % k.split("|")[3])
+            _print("  also removed: %s" % k.split("|", 3)[3])
         if res["now_uses"]:
             _print("  now uses: %s" % ", ".join(res["now_uses"]))
         if res["status"] in ("migrated", "applied_untested", "awaiting_tests"):
