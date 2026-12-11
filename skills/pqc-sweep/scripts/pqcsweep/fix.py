@@ -249,6 +249,14 @@ def _repreferred(rec, after, others_gone, introduced):
     return gone, keep
 
 
+def _line_window(text, rec):
+    """The lines the finding's directive can be on now: where it was, moved by
+    however many lines the file grew or shrank (a comment added above it)."""
+    f = rec["finding"]
+    delta = text.count("\n") - (rec.get("line_counts") or {}).get(f["file"], text.count("\n"))
+    return f["line"] + min(0, delta), f["line"] + max(0, delta)
+
+
 def _directive_specs(repo, rec, keyword):
     """[(operator+list)] of the directives named keyword near the finding."""
     from . import configs
@@ -258,11 +266,12 @@ def _directive_specs(repo, rec, keyword):
             text = fh.read()
     except OSError:
         return None
-    # The directive on the finding's own line: another block's directive a
-    # few lines away is not this one.
+    # The directive where the finding was: another block's directive a few
+    # lines away is not this one.
+    lo, hi = _line_window(text, rec)
     out = []
     for m in configs._SSH_LIST.finditer(text):
-        if m.group(1).lower() == keyword.lower() and text.count("\n", 0, m.start()) + 1 == f["line"]:
+        if m.group(1).lower() == keyword.lower() and lo <= text.count("\n", 0, m.start()) + 1 <= hi:
             out.append(m.group(2).strip('"'))
     return out
 
@@ -296,10 +305,11 @@ def _exclusions_kept(repo, rec):
             text = fh.read()
     except OSError:
         return False
+    lo, hi = _line_window(text, rec)
     for m in configs._SSH_LIST.finditer(text):
         spec = m.group(2).strip('"')
         if m.group(1).lower() == "kexalgorithms" and spec.startswith("-") and \
-                text.count("\n", 0, m.start()) + 1 == f["line"]:
+                lo <= text.count("\n", 0, m.start()) + 1 <= hi:
             if {n.lower() for n in spec[1:].split(",") if n} == kept:
                 return True
     return False

@@ -24,7 +24,8 @@ _CI = [
     ("jarsigner", re.compile(r"\bjarsigner\b")),
     ("npm provenance", re.compile(r"\bnpm\s+publish\b[^\n]*--provenance\b")),
     ("notation", re.compile(r"\bnotation\s+sign\b")),
-    ("git signing", re.compile(r"\bgit\b[^\n]*\s(?:commit|tag)\b[^\n]*\s-(?:S|s|-gpg-sign|-sign)\b|"
+    ("git signing", re.compile(r"\bgit\b[^\n]*\scommit\b[^\n]*\s(?:-S|--gpg-sign)|"
+                               r"\bgit\b[^\n]*\stag\b[^\n]*\s(?:-[sS]|--sign|--local-user)\b|"
                                r"\b(?:commit|tag)\.gpg[Ss]ign\b|\bgpg\.format\b|\buser\.signingkey\b")),
 ]
 # A git config kept in the repository.
@@ -57,7 +58,7 @@ def scan_text(rel, text, ssh_server=False):
                 out.append({"tool": tool, "file": rel, "line": _line(text, m.start()),
                             "evidence": m.group(0).strip()[:80], "note": NOTE})
     if os.path.basename(rel).lower() in GIT_CONFIGS:
-        for m in re.finditer(r"^\s*(gpgsign|format|signingkey)\s*=\s*(\S+)", text, re.M | re.I):
+        for m in re.finditer(r"^\s*(?:gpgsign|signingkey|format\s*=\s*(?:openpgp|ssh|x509))\b[^\n]*", text, re.M | re.I):
             out.append({"tool": "git signing", "file": rel, "line": _line(text, m.start()),
                         "evidence": m.group(0).strip()[:80], "note": NOTE})
     if os.path.basename(rel) == "package.json":

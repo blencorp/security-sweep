@@ -2125,5 +2125,23 @@ class PlanPriorityTest(unittest.TestCase):
             self.assertTrue(t["title"] and t["why"])
 
 
+class FinalReviewTest(unittest.TestCase):
+    def test_envoy_max_is_not_borrowed_from_the_next_chain(self):
+        text = ("a:\n  tls_minimum_protocol_version: TLSv1_0\nb:\n  tls_minimum_protocol_version: TLSv1_2\n"
+                "  tls_maximum_protocol_version: TLSv1_2\n# tls_minimum_protocol_version: TLSv1_0\n")
+        hits = configs.scan_envoy(text)
+        self.assertEqual([(h[1], h[5]) for h in hits], [(2, "TLSv1 TLSv1.1 TLSv1.2 TLSv1.3"), (4, "TLSv1.2")])
+
+    def test_kms_specs_real_names_are_recognised(self):
+        for name in ("RSA_SIGN_PKCS1_2048_SHA1", "ECC_NIST_EDWARDS25519", "ML_KEM_768", "PQ_SIGN_ML_DSA_65"):
+            self.assertFalse(configs._kms_algo(name)[0].startswith("unrecognized:"), name)
+
+    def test_git_signing_ignores_signoff_and_pretty_format(self):
+        from pqcsweep import signing
+        self.assertEqual(signing.scan_text(".github/workflows/x.yml", "run: git commit -s -m x\n"), [])
+        self.assertEqual(signing.scan_text(".gitconfig", "[pretty]\n  format = %h\n"), [])
+        self.assertTrue(signing.scan_text(".github/workflows/x.yml", "run: git tag -s v1\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

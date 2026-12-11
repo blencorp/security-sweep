@@ -328,27 +328,40 @@ def is_envoy(text):
     return "_protocol_version" in text or "ecdh_curves" in text
 
 
+def _commented(text, pos):
+    """Is pos after a '#' on its own line (a YAML comment)?"""
+    return "#" in text[text.rfind("\n", 0, pos) + 1:pos]
+
+
 def scan_envoy(text):
     out = []
     # A tls_params block sets min and max together; a max below TLS 1.3
-    # also counts on its own.
-    maxes = [(m.start(), m) for m in _ENVOY_MAX.finditer(text) if m.group(1) != "TLS_AUTO"]
-    used = set()
-    for m in _ENVOY_MIN.finditer(text):
+    # also counts on its own. Each max pairs with the nearest min, and each
+    # min takes at most one, so a neighbouring filter chain's max is not borrowed.
+    mins = [m for m in _ENVOY_MIN.finditer(text) if not _commented(text, m.start())]
+    maxes = [m for m in _ENVOY_MAX.finditer(text) if m.group(1) != "TLS_AUTO" and not _commented(text, m.start())]
+    pairs = sorted((abs(mx.start() - mn.start()), i, j) for i, mn in enumerate(mins) for j, mx in enumerate(maxes)
+                   if abs(mx.start() - mn.start()) < 300)
+    paired, taken = {}, set()
+    for _, i, j in pairs:
+        if i not in paired and j not in taken:
+            paired[i] = j
+            taken.add(j)
+    for i, m in enumerate(mins):
         if m.group(1) == "TLS_AUTO":
             continue  # Envoy's own default: not in the repository
         r = rules.tls_version(m.group(1).replace("_", "."))
-        hi = next((mx for pos, mx in maxes if abs(pos - m.start()) < 300), None)
+        hi = maxes[paired[i]] if i in paired else None
         h = rules.tls_version(hi.group(1).replace("_", ".")) if hi else 5
-        if hi:
-            used.add(hi.start())
         out.append(("envoy-tls-min", _line(text, m.start()), rules.tls_rule(r) if h >= 5 else "TLS<1.3", "protocol",
                     m.group(0).strip(), _tls_token(r, h)))
-    for pos, m in maxes:
+    for j, m in enumerate(maxes):
         h = rules.tls_version(m.group(1).replace("_", "."))
-        if pos not in used and h < 5:
-            out.append(("envoy-tls-max", _line(text, pos), "TLS<1.3", "protocol", m.group(0).strip(), _tls_token(0, h)))
+        if j not in taken and h < 5:
+            out.append(("envoy-tls-max", _line(text, m.start()), "TLS<1.3", "protocol", m.group(0).strip(), _tls_token(0, h)))
     for m in _ENVOY_CURVES_INLINE.finditer(text):
+        if _commented(text, m.start()):
+            continue
         spec = ",".join(x.strip().strip("'\"") for x in m.group(1).split(",") if x.strip())
         out.extend(_group_hits("envoy-curves", text, m, spec, r","))
     for m in _ENVOY_CURVES_BLOCK.finditer(text):
@@ -410,10 +423,14 @@ _KMS_EXACT = {
     "ML_DSA_44": ("ML-DSA", "signature"), "ML_DSA_65": ("ML-DSA", "signature"), "ML_DSA_87": ("ML-DSA", "signature"),
     "EC_SIGN_P256_SHA256": ("ECDSA", "signature"), "EC_SIGN_P384_SHA384": ("ECDSA", "signature"),
     "EC_SIGN_SECP256K1_SHA256": ("ECDSA", "signature"), "EC_SIGN_ED25519": ("EdDSA", "signature"),
+    "ECC_NIST_EDWARDS25519": ("EdDSA", "signature"),
+    "ML_KEM_768": ("ML-KEM", "key-establishment"), "ML_KEM_1024": ("ML-KEM", "key-establishment"),
+    "PQ_SIGN_ML_DSA_44": ("ML-DSA", "signature"), "PQ_SIGN_ML_DSA_65": ("ML-DSA", "signature"),
+    "PQ_SIGN_ML_DSA_87": ("ML-DSA", "signature"),
     "RSA": ("RSA", "undetermined"), "RSA-HSM": ("RSA", "undetermined"), "EC": ("EC", "undetermined"),
     "EC-HSM": ("EC", "undetermined"), "ECDSA": ("ECDSA", "signature"), "ED25519": ("EdDSA", "signature"),
 }
-_KMS_RSA = re.compile(r"^RSA_(SIGN_(PSS|PKCS1)_(2048|3072|4096)_SHA(256|512)|SIGN_RAW_PKCS1_(2048|3072|4096)|"
+_KMS_RSA = re.compile(r"^RSA_(SIGN_(PSS|PKCS1)_(2048|3072|4096)_SHA(1|256|512)|SIGN_RAW_PKCS1_(2048|3072|4096)|"
                       r"DECRYPT_OAEP_(2048|3072|4096)_SHA(1|256|512))$")
 _KMS_SHAPED = re.compile(r"^(RSA|ECC?|EC_SIGN|ML_?DSA|ML_?KEM|SLH_?DSA|PQ)[_-]")
 
