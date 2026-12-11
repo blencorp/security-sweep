@@ -14,6 +14,8 @@ import time
 from . import __version__, configs, facets, keys, lockfiles, patterns, rules, runtimes, signing, snapshot
 
 MAX_BYTES = 2 * 1024 * 1024
+# scan.json layout version: bump when a field changes meaning or goes away.
+SCHEMA = 1
 
 NOT_SCANNED = {
     ".py": "Python", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".rb": "Ruby", ".cs": "C#",
@@ -215,21 +217,35 @@ def excluded(rel, patterns_):
     return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p.rstrip("/") + "/*") for p in patterns_)
 
 
-def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd=None):
-    all_files = snapshot.project_files(repo)
-    files = [f for f in all_files if not excluded(f, exclude)]
-    n_excluded = len(all_files) - len(files)
-    findings, incomplete, warnings, signing_items = [], [], [], []
+class DiskSource:
+    """The project as it is on disk."""
+
+    def __init__(self, repo):
+        self.repo = repo
+
+    def islink(self, rel):
+        return os.path.islink(os.path.join(self.repo, rel))
+
+    def isfile(self, rel):
+        return os.path.isfile(os.path.join(self.repo, rel))
+
+    def read(self, rel):
+        return _read(os.path.join(self.repo, rel))
+
+
+def scan_files(source, files):
+    """The per-file part of a scan, over any source of files (the working
+    tree, or a git revision for `scan --base`)."""
+    findings, warnings, signing_items = [], [], []
     scanned = {"js": 0, "php": 0, "config": 0, "keys": 0}
     not_scanned, skipped = {}, []
     for rel in files:
-        path = os.path.join(repo, rel)
         low = rel.lower()
-        if os.path.islink(path):
+        if source.islink(rel):
             if patterns.lang_of(rel) or configs.is_config(rel) or configs.is_ssh_config(rel) or low.endswith((".pem", ".crt", ".cer", ".key", ".pub")):
                 skipped.append({"path": rel, "reason": "symlink, not followed"})
             continue
-        if not os.path.isfile(path):
+        if not source.isfile(rel):
             continue
         ext = os.path.splitext(low)[1]
         if low.endswith(keys.BINARY_STORES):
@@ -249,7 +265,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
             os.path.basename(low) in ("authorized_keys", "authorized_keys2")
         if not (lang or is_conf or is_caddy or is_ssh or might_key or ext in ("", ".txt", ".env", ".yml", ".yaml", ".json")):
             continue
-        text, err = _read(path)
+        text, err = source.read(rel)
         if text is None:
             if lang or is_conf or is_caddy or is_ssh or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
                 skipped.append({"path": rel, "reason": "binary content, not scanned" if err == "binary" else err})
@@ -276,6 +292,16 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
             if items:
                 scanned["keys"] += 1
                 findings.extend(_key_findings(rel, items))
+
+    return findings, warnings, signing_items, scanned, not_scanned, skipped
+
+
+def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd=None):
+    all_files = snapshot.project_files(repo)
+    files = [f for f in all_files if not excluded(f, exclude)]
+    n_excluded = len(all_files) - len(files)
+    incomplete = []
+    findings, warnings, signing_items, scanned, not_scanned, skipped = scan_files(DiskSource(repo), files)
 
     deps, dep_problems = _dependencies(repo, files, exclude)
     decl = runtimes.declared(repo, files)
@@ -310,7 +336,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
         f["id"] = "I%d" % i
 
     return {
-        "tool": "pqc-sweep", "version": __version__, "repo": repo, "generated_at": _now(),
+        "tool": "pqc-sweep", "version": __version__, "schema": SCHEMA, "repo": repo, "generated_at": _now(),
         "status": "INCOMPLETE" if incomplete else "COMPLETE", "incomplete": incomplete,
         "coverage": {"scanned": scanned, "not_scanned": not_scanned, "skipped": skipped, "excluded": list(exclude)},
         "findings": attention, "inventory": inventory, "dependencies": deps, "signing": signing_items,

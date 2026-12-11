@@ -197,6 +197,15 @@ $PQC plan --repo . --fix F9 --approve migration
 $PQC check F9 --repo . --tests pass       # after applying
 $PQC revert F9 --repo . --reason "test failed"
 $PQC report --repo .
+$PQC scan --repo . --base origin/main     # PR check: exit 1 if this change weakens anything
+```
+
+In CI, `scan --base` fails a pull request that adds a weak use, downgrades TLS or an OpenSSH list, removes a hybrid group, or adds a file the scan can't inspect. The base branch is read from git objects, never checked out:
+
+```yaml
+- uses: actions/checkout@v4
+  with: { fetch-depth: 0 }
+- run: python3 skills/pqc-sweep/scripts/pqc_sweep.py scan --repo . --base origin/${{ github.base_ref }}
 ```
 
 Its rules, from [`SKILL.md`](skills/pqc-sweep/SKILL.md), word for word:

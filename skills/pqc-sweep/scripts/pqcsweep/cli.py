@@ -5,7 +5,7 @@ import os
 import shlex
 import sys
 
-from . import fix, inventory, plan, report, state
+from . import fix, guard, inventory, plan, report, state
 
 SCRIPT = "pqc_sweep.py"
 
@@ -45,11 +45,18 @@ def cmd_scan(args):
     shown = inventory.select(result, args.algorithm)
     md = report.scan_markdown(shown)
     state.write_text(os.path.join(out, "inventory.md"), report.scan_markdown(result))
+    cmp = None
+    if args.base:
+        cmp = guard.compare(guard.scan_base(repo, args.base, args.exclude), result, args.strict_incomplete)
+        shown = dict(shown, comparison=cmp)
+        md = md.rstrip("\n") + "\n\n" + guard.markdown(cmp)
     if args.json:
         _print(json.dumps(shown, indent=2))
     else:
         _print(md)
         _print("Run directory: %s" % out)
+    if cmp is not None:
+        return 1 if cmp["regressions"] else 0
     return 2 if result["status"] == "INCOMPLETE" else 0
 
 

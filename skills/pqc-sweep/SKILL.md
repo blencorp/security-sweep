@@ -22,6 +22,7 @@ Find every place the project uses cryptography, say what NIST says about each, a
 ## Modes
 
 - **Question** ("do we use RSA?", "are we affected by this advisory?", "where is SHA-1 / P-256 / TLS 1.2?"): run `scan` with `--algorithm X` for each algorithm, curve, cipher or TLS version named, and answer from its output, including Not covered. If it says a name is not recognised, say the scan cannot answer for it. Change nothing.
+- **Guard** ("does this PR weaken our cryptography?", a CI check): `SWEEP scan --repo <repo> --base <ref>` (for example `origin/main`). Exit 1 means a regression: report each one (new finding, downgrade, post-quantum use removed, file no longer inspectable) and the warnings. Change nothing.
 - **Migrate** ("start our PQC migration", "remove SHA-1"): follow the workflow below.
 
 ## Setup

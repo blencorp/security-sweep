@@ -1620,6 +1620,100 @@ class CaFirstTest(unittest.TestCase):
         self.assertEqual(sig[0]["role"], "possible root")
 
 
+@unittest.skipUnless(shutil.which("git"), "git not on PATH")
+class GuardTest(unittest.TestCase):
+    """scan --base: regressions against a git revision, read in memory."""
+
+    def _repo(self, files):
+        e = SshConfigTest._project(self, files)
+        g = ["git", "-C", e.repo, "-c", "user.email=t@example.com", "-c", "user.name=t"]
+        subprocess.run(g + ["init", "-q"], check=True)
+        subprocess.run(g + ["add", "-A"], check=True)
+        subprocess.run(g + ["commit", "-qm", "base"], check=True)
+        return e
+
+    def _write(self, e, rel, text):
+        os.makedirs(os.path.dirname(os.path.join(e.repo, rel)) or e.repo, exist_ok=True)
+        with open(os.path.join(e.repo, rel), "w") as f:
+            f.write(text)
+
+    def _guard(self, e, *extra):
+        code, out = e.run("scan", "--repo", e.repo, "--base", "HEAD", "--json", *extra)
+        return code, json.loads(out)["comparison"]
+
+    def test_unchanged_project_passes(self):
+        e = self._repo({"src/a.js": "crypto.createHash('sha1');\n"})
+        code, cmp = self._guard(e)
+        self.assertEqual((code, cmp["regressions"]), (0, []))
+
+    def test_new_weak_use_downgrade_and_removed_hybrid_fail(self):
+        e = self._repo({"src/a.js": "crypto.createHash('sha256');\n",
+                        "nginx/s.conf": "ssl_protocols TLSv1.3;\nssl_ecdh_curve X25519MLKEM768:X25519;\n"})
+        self._write(e, "src/a.js", "crypto.createHash('sha1');\ncrypto.createHash('sha256');\n")
+        self._write(e, "nginx/s.conf", "ssl_protocols TLSv1.2 TLSv1.3;\nssl_ecdh_curve X25519;\n")
+        code, cmp = self._guard(e)
+        self.assertEqual(code, 1)
+        kinds = sorted((r["kind"], r["algorithm"]) for r in cmp["regressions"])
+        self.assertEqual(kinds, [("downgrade", "ECDH"), ("downgrade", "TLS<1.3"), ("new finding", "SHA-1"),
+                                 ("post-quantum use removed", "HYBRID-KEM")])
+
+    def test_moved_lines_and_files_are_not_new(self):
+        e = self._repo({"src/a.js": "crypto.createHash('sha1');\n"})
+        os.rename(os.path.join(e.repo, "src/a.js"), os.path.join(e.repo, "src/b.js"))
+        self._write(e, "src/b.js", "\n\n// moved\ncrypto.createHash('sha1');\n")
+        code, cmp = self._guard(e)
+        self.assertEqual((code, cmp["regressions"], cmp["moved"]), (0, [], 1))
+
+    def test_replacing_one_hybrid_with_another_is_not_a_removal(self):
+        e = self._repo({"nginx/s.conf": "ssl_ecdh_curve X25519MLKEM768:X25519;\n"})
+        self._write(e, "nginx/s.conf", "ssl_ecdh_curve SecP256r1MLKEM768:X25519;\n")
+        code, cmp = self._guard(e)
+        self.assertEqual((code, cmp["regressions"]), (0, []))
+
+    def test_new_classical_fallback_is_a_warning(self):
+        e = self._repo({"etc/ssh/sshd_config": "KexAlgorithms mlkem768x25519-sha256\n"})
+        self._write(e, "etc/ssh/sshd_config", "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n")
+        code, cmp = self._guard(e)
+        self.assertEqual(code, 0)
+        self.assertTrue(any("curve25519-sha256 added" in w for w in cmp["warnings"]), cmp)
+
+    def test_unsupported_language_warns_unless_strict(self):
+        e = self._repo({"src/a.js": "x;\n"})
+        self._write(e, "tool.py", "x = 1\n")
+        code, cmp = self._guard(e)
+        self.assertEqual((code, cmp["regressions"]), (0, []))
+        self.assertTrue(cmp["warnings"])
+        code, cmp = self._guard(e, "--strict-incomplete")
+        self.assertEqual(code, 1)
+
+    def test_new_uninspectable_file_fails(self):
+        e = self._repo({"src/a.js": "x;\n"})
+        os.symlink("a.js", os.path.join(e.repo, "src/link.js"))
+        code, cmp = self._guard(e)
+        self.assertEqual(code, 1)
+        self.assertEqual(cmp["regressions"][0]["kind"], "not inspected")
+
+    def test_base_is_read_without_touching_the_working_tree(self):
+        e = self._repo({"src/a.js": "crypto.createHash('sha1');\n", "k.pem": "-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----\n"})
+        os.remove(os.path.join(e.repo, "k.pem"))
+        before = sorted(os.listdir(e.repo))
+        self._guard(e)
+        self.assertEqual(sorted(os.listdir(e.repo)), before)
+        status = subprocess.run(["git", "-C", e.repo, "status", "--porcelain"], capture_output=True, text=True).stdout
+        self.assertEqual(status.strip(), "D k.pem")
+
+    def test_bad_ref_is_a_usage_error(self):
+        e = self._repo({"src/a.js": "x;\n"})
+        code, out = e.run("scan", "--repo", e.repo, "--base", "no-such-ref")
+        self.assertEqual(code, 3)
+        self.assertIn("not a commit", out)
+
+    def test_scan_json_has_a_schema_version(self):
+        e = self._repo({"src/a.js": "x;\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(scan["schema"], 1)
+
+
 class PlanPriorityTest(unittest.TestCase):
     def test_key_establishment_then_signatures_then_the_rest(self):
         e = Env("app")

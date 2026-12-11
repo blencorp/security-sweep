@@ -9,8 +9,11 @@ one approved change at a time.
   revert ID --repo DIR       restore the planned files
   report --repo DIR          per-finding outcome
 
-Exit codes: 0 done, 1 check failed, 2 INCOMPLETE (something was not scanned
-or could not be classified), 3 usage error.
+  scan   --repo DIR --base REF   PR check: what this change adds compared with REF
+
+Exit codes: 0 done, 1 check failed (or, with scan --base, a regression),
+2 INCOMPLETE (something was not scanned or could not be classified), 3 usage
+error.
 """
 
 import argparse
@@ -48,6 +51,9 @@ def main(argv=None):
     s.add_argument("--php-cmd", metavar="CMD", help="command that runs the production PHP (default: php on PATH)")
     s.add_argument("--openssl-cmd", metavar="CMD", help="command that runs the TLS server's openssl (default: openssl on PATH)")
     s.add_argument("--ssh-cmd", metavar="CMD", help="command that runs ssh from the SSH server's OpenSSH (default: ssh on PATH)")
+    s.add_argument("--base", metavar="REF", help="compare with this git revision (a PR check): exit 1 on a regression")
+    s.add_argument("--strict-incomplete", action="store_true",
+                   help="with --base, also fail when files in an unsupported language are added")
 
     pl = sub.add_parser("plan", help="what migrating each finding would take")
     common(pl)

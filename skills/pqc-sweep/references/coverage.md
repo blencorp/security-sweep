@@ -54,6 +54,14 @@
 
 `plan --fix` refuses a footprint (including `--allow-file` paths) that holds a PEM private-key marker (also when escaped in a string, such as `\x20`), a private or secret (`kty: "oct"`) JWK, binary content, a key or key-store extension (`.key .pem .p8 .pk8 .p12 .pfx .jks .keystore .der .p7b .p7c .bks`), a symlink, or a path outside the project. Key material in other encodings (a base64-wrapped PEM, a key split across concatenated strings) is not recognised: keep keys out of source files.
 
+## Comparing with a revision (`scan --base REF`)
+
+The base revision is read from git objects in memory (`git ls-tree`, `git cat-file --batch`): nothing is checked out, written to disk or run from it, and the working tree's `.gitignore`, the dependency-directory rule and `--exclude` apply to both sides. Both sides are scanned by the same code and rules. Lockfiles and runtimes are not compared.
+
+- Regressions (exit 1): a new finding that needs attention (a downgrade when the same file and kind of setting had an approved or post-quantum use), a post-quantum or hybrid use removed and not replaced by another in the same file and kind of setting, and a file that can no longer be inspected (new symlink, binary key store, oversized or binary file). With `--strict-incomplete`, new files in an unsupported language too.
+- Warnings: new files in an unsupported language, and a classical fallback added to an OpenSSH list whose preferred algorithm did not change.
+- A use that only moved (another line, or another file with the same evidence) is not new. Findings are compared by their key (pattern, file, algorithm, evidence), counted, so a second copy of an existing use is new.
+
 ## Searching (`scan --algorithm X`)
 
 Each use carries normalised names: the rule (`ECDH`), and the parameters its code spelled out (`P-256`, `X25519`, `AES-128`, `GCM`, `SHA3-224`, `HMAC-SHA-256`, and the TLS versions a setting allows, e.g. `TLS1.2`). A term matches a use that carries every specific name the term implies, so `aes-128-ecb` does not match `aes-256-gcm`, and `P-256` does not match `X25519`. A curve name also matches a use whose curve the code does not show. A term the tool does not recognise is reported as such, never as "not used".
