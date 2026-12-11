@@ -274,7 +274,7 @@ def scan_files(source, files):
         low = rel.lower()
         if source.islink(rel):
             if patterns.lang_of(rel) or configs.is_config(rel) or configs.is_ssh_config(rel) or configs.is_haproxy(rel) or \
-                    low.endswith((".pem", ".crt", ".cer", ".key", ".pub", ".tf")):
+                    low.endswith((".pem", ".crt", ".cer", ".key", ".pub", ".tf", ".yml", ".yaml", ".json")):
                 skipped.append({"path": rel, "reason": "symlink, not followed"})
             continue
         if not source.isfile(rel):

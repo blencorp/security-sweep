@@ -2033,6 +2033,56 @@ class AdvisorReviewTest(unittest.TestCase):
         self.assertEqual(st, "migrated")
 
 
+class SecondPassTest(unittest.TestCase):
+    """Reproductions from the second three-way review, 2026-12-11."""
+
+    def _p(self, files):
+        return SshConfigTest._project(self, files, PROBE_SSH_MLKEM)
+
+    def _st(self, e, pred, old, new):
+        return BuildReviewTest._fix(self, e, pred, old, new)
+
+    def test_deleting_an_identical_directive_in_another_block_is_out_of_scope(self):
+        conf = "Host a\n  MACs hmac-sha2-256,hmac-sha1\nHost b\n  MACs hmac-sha2-256\n"
+        e = self._p({"etc/ssh/sshd_config": conf})
+        st = self._st(e, lambda f: f["pattern"] == "ssh-member", conf, "Host a\n  MACs hmac-sha2-256\nHost b\n")
+        self.assertNotIn(st, ("migrated", "applied_untested"))
+
+    def test_only_the_planned_line_may_change(self):
+        e = self._p({"etc/ssh/sshd_config": "Port 22\nKexAlgorithms -mlkem*\n"})
+        st = self._st(e, lambda f: f["algorithm"] == "SSH-PQ-KEX-REMOVED", "KexAlgorithms -mlkem*\n", '\nKexAlgorithms ""\n')
+        self.assertEqual(st, "exclusions_changed")
+        e = self._p({"etc/ssh/sshd_config": "KexAlgorithms -mlkem768x25519-sha256\n"})
+        st = self._st(e, lambda f: f["algorithm"] == "SSH-PQ-KEX-REMOVED", "KexAlgorithms -mlkem768x25519-sha256\n",
+                      "KexAlgorithms -curve25519-sha256\n")
+        self.assertEqual(st, "exclusions_changed")
+
+    def test_pycryptodome_mode_is_read_from_its_own_call(self):
+        hits = patterns.scan_text("c = AES.new(k, AES.MODE_CBC)\nunused = AES.MODE_GCM\n", "py")[0]
+        self.assertEqual(hits[0][5], "AES")
+
+    def test_envoy_limits_from_different_blocks_are_not_paired(self):
+        hits = configs.scan_envoy('[{"tls_params":{"tls_minimum_protocol_version":"TLSv1_3"}},'
+                                  '{"tls_params":{"tls_maximum_protocol_version":"TLSv1_2"}}]')
+        self.assertEqual(sorted((h[0], h[2]) for h in hits), [("envoy-tls-max", "TLS<1.3"), ("envoy-tls-min", "TLS1.3")])
+
+    def test_gitconfig_sections_and_values(self):
+        from pqcsweep import signing
+        got = signing.scan_text(".gitconfig", "[commit]\n  gpgsign = false\n[log]\n  format = oneline\n[pretty]\n  format = ssh\n"
+                                              "[tag]\n  gpgsign = true\n[gpg]\n  format = ssh\n")
+        self.assertEqual([x["line"] for x in got], [8, 10])
+
+    def test_symlinked_yaml_is_reported(self):
+        e = self._p({"real/envoy.yaml": "tls_params:\n  tls_minimum_protocol_version: TLSv1_2\n"})
+        os.symlink("real/envoy.yaml", os.path.join(e.repo, "envoy.yaml"))
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertTrue(any(s["path"] == "envoy.yaml" for s in scan["coverage"]["skipped"]))
+
+    def test_python_set_groups_is_scanned(self):
+        hits = patterns.scan_text("ctx.set_groups('prime256v1')\n", "py")[0]
+        self.assertEqual((hits[0][0], hits[0][2]), ("py-tls-groups", "ECDH"))
+
+
 @unittest.skipUnless(shutil.which("git"), "git not on PATH")
 class GuardReviewTest(unittest.TestCase):
     def _repo(self, files):

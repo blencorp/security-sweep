@@ -122,8 +122,8 @@ def check(repo, run_dir, scan, fid, tests=None):
         listed = {n.lower() for n in (f0.get("list") or [m["name"] for m in f0.get("members") or []])}
         introduced = [x for x in introduced if not (x["pattern"] in ("ssh-member", "ssh-sha1") and _near(rec, x, repo)
                                                     and (x.get("member") or "").lower() in listed)]
-    exclusions_ok = rec["finding"].get("pattern") != "ssh-kex-removed" or _exclusions_kept(repo, rec)
-    list_ok = rec["finding"].get("pattern") not in ("ssh-member", "ssh-sha1") or _member_removed(repo, rec)
+    exclusions_ok = rec["finding"].get("pattern") != "ssh-kex-removed" or _exclusions_kept(repo, rec, d)
+    list_ok = rec["finding"].get("pattern") not in ("ssh-member", "ssh-sha1") or _member_removed(repo, rec, d)
 
     if tests is None:
         tests = prior.get("tests") if prior.get("checked_snapshot") == snapshot.take(repo) else None
@@ -249,70 +249,68 @@ def _repreferred(rec, after, others_gone, introduced):
     return gone, keep
 
 
-def _line_window(text, rec):
-    """The lines the finding's directive can be on now: where it was, moved by
-    however many lines the file grew or shrank (a comment added above it)."""
-    f = rec["finding"]
-    delta = text.count("\n") - (rec.get("line_counts") or {}).get(f["file"], text.count("\n"))
-    return f["line"] + min(0, delta), f["line"] + max(0, delta)
-
-
-def _directive_specs(repo, rec, keyword):
-    """[(operator+list)] of the directives named keyword near the finding."""
-    from . import configs
+def _line_edit(d, repo, rec):
+    """How the planned file changed against its plan-time copy, when the
+    change is confined to the finding's line: ("deleted", None) or
+    ("replaced", new_line). None when any other line changed (added, removed
+    or edited), however harmless it looks."""
+    import difflib
     f = rec["finding"]
     try:
+        with open(os.path.join(d, "before", f["file"]), encoding="utf-8", errors="replace") as fh:
+            old = fh.read().splitlines()
         with open(os.path.join(repo, f["file"]), encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
+            new = fh.read().splitlines()
     except OSError:
         return None
-    # The directive where the finding was: another block's directive a few
-    # lines away is not this one.
-    lo, hi = _line_window(text, rec)
-    out = []
-    for m in configs._SSH_LIST.finditer(text):
-        if m.group(1).lower() == keyword.lower() and lo <= text.count("\n", 0, m.start()) + 1 <= hi:
-            out.append(m.group(2).strip('"'))
-    return out
+    i = f["line"] - 1
+    ops = [op for op in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if op[0] != "equal"]
+    if len(ops) != 1:
+        return None
+    tag, i1, i2, j1, j2 = ops[0]
+    if tag == "delete" and (i1, i2) == (i, i + 1):
+        return "deleted", None
+    if tag == "replace" and (i1, i2) == (i, i + 1) and j2 - j1 == 1:
+        return "replaced", new[j1]
+    return None
 
 
-def _member_removed(repo, rec):
-    """Removing one member of an OpenSSH list must leave exactly the other
-    members, in order, with the same operator; with no members left, the
-    directive goes (OpenSSH's default applies)."""
+def _parse_directive(line):
+    from . import configs
+    m = configs._SSH_LIST.match(line + "\n")
+    return (m.group(1).lower(), m.group(2).strip('"')) if m else None
+
+
+def _member_removed(repo, rec, d):
+    """Removing one member of an OpenSSH list must change only that line, to
+    exactly the other members in order with the same operator; with no
+    members left, the directive line goes (OpenSSH's default applies)."""
     f = rec["finding"]
     member = (f.get("member") or "").lower()
     rest = [n for n in f.get("list") or [] if n.lower() != member]
-    specs = _directive_specs(repo, rec, f.get("keyword") or "")
-    if specs is None:
+    edit = _line_edit(d, repo, rec)
+    if not edit:
         return False
     if not rest:
-        return specs == []
-    return specs == [(f.get("operator") or "") + ",".join(rest)]
+        return edit[0] == "deleted"
+    return edit[0] == "replaced" and _parse_directive(edit[1]) == (
+        (f.get("keyword") or "").lower(), (f.get("operator") or "") + ",".join(rest))
 
 
-def _exclusions_kept(repo, rec):
-    """After taking mlkem* out of a KexAlgorithms '-' list, the other
-    exclusions must still be there, on a '-' line at the same place."""
-    from . import configs
+def _exclusions_kept(repo, rec, d):
+    """Taking mlkem* out of a KexAlgorithms '-' list must change only that
+    line, keeping every other exclusion; with nothing else excluded, the
+    line goes (an empty list, or a new exclusion, is not the planned fix)."""
     f = rec["finding"]
-    kept = {n.lower() for n in f.get("kept_exclusions") or []}
-    if not kept:
-        # Nothing else was excluded: the directive goes, not an empty list.
-        return not [s for s in (_directive_specs(repo, rec, "KexAlgorithms") or []) if s.strip("-^+ ") == ""]
-    try:
-        with open(os.path.join(repo, f["file"]), encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
-    except OSError:
+    kept = [n.lower() for n in f.get("kept_exclusions") or []]
+    edit = _line_edit(d, repo, rec)
+    if not edit:
         return False
-    lo, hi = _line_window(text, rec)
-    for m in configs._SSH_LIST.finditer(text):
-        spec = m.group(2).strip('"')
-        if m.group(1).lower() == "kexalgorithms" and spec.startswith("-") and \
-                lo <= text.count("\n", 0, m.start()) + 1 <= hi:
-            if {n.lower() for n in spec[1:].split(",") if n} == kept:
-                return True
-    return False
+    if not kept:
+        return edit[0] == "deleted"
+    parsed = edit[0] == "replaced" and _parse_directive(edit[1])
+    return bool(parsed) and parsed[0] == "kexalgorithms" and parsed[1].startswith("-") and \
+        sorted(n.lower() for n in parsed[1][1:].split(",") if n) == sorted(kept)
 
 
 def _unsafe_paths(repo, rels):

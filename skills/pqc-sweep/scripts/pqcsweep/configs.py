@@ -294,9 +294,11 @@ def scan_haproxy(text):
         off = re.findall(r"\bno-(sslv3|tlsv1[0-3])\b", rest)
         names = {"sslv3": "SSLv3", "tlsv10": "TLSv1", "tlsv11": "TLSv1.1", "tlsv12": "TLSv1.2", "tlsv13": "TLSv1.3"}
         if not lo and not force and (off or hi):
-            # Versions turned off one by one, or only a maximum: what is left.
+            # Versions turned off one by one, or only a maximum, with no
+            # minimum: HAProxy's own default minimum applies and is not in the
+            # repository, so only TLS 1.2 and 1.3 are counted as known to be on.
             h = rules.tls_version(hi.group(1)) if hi else 5
-            left = [v for v in ("TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3")
+            left = [v for v in ("TLSv1.2", "TLSv1.3")
                     if v not in {names[x] for x in off} and (h is None or rules.tls_version(v) <= h)]
             if left:
                 r = min(rules.tls_version(v) for v in left)
@@ -340,8 +342,11 @@ def scan_envoy(text):
     # min takes at most one, so a neighbouring filter chain's max is not borrowed.
     mins = [m for m in _ENVOY_MIN.finditer(text) if not _commented(text, m.start())]
     maxes = [m for m in _ENVOY_MAX.finditer(text) if m.group(1) != "TLS_AUTO" and not _commented(text, m.start())]
+    # Only within one tls_params block: another "tls_params" between them
+    # means a different listener or cluster.
     pairs = sorted((abs(mx.start() - mn.start()), i, j) for i, mn in enumerate(mins) for j, mx in enumerate(maxes)
-                   if abs(mx.start() - mn.start()) < 300)
+                   if abs(mx.start() - mn.start()) < 300
+                   and "tls_params" not in text[min(mx.start(), mn.start()) + 1:max(mx.start(), mn.start())])
     paired, taken = {}, set()
     for _, i, j in pairs:
         if i not in paired and j not in taken:

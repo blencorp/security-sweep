@@ -58,9 +58,23 @@ def scan_text(rel, text, ssh_server=False):
                 out.append({"tool": tool, "file": rel, "line": _line(text, m.start()),
                             "evidence": m.group(0).strip()[:80], "note": NOTE})
     if os.path.basename(rel).lower() in GIT_CONFIGS:
-        for m in re.finditer(r"^\s*(?:gpgsign|signingkey|format\s*=\s*(?:openpgp|ssh|x509))\b[^\n]*", text, re.M | re.I):
-            out.append({"tool": "git signing", "file": rel, "line": _line(text, m.start()),
-                        "evidence": m.group(0).strip()[:80], "note": NOTE})
+        # [commit]/[tag] gpgsign = true, [gpg] format, [user] signingkey.
+        section = ""
+        for i, raw in enumerate(text.splitlines(), 1):
+            line = raw.split("#", 1)[0].split(";", 1)[0].strip()
+            sm = re.match(r"^\[\s*([\w.-]+)", line)
+            if sm:
+                section = sm.group(1).lower()
+                continue
+            km = re.match(r"^([\w.-]+)\s*=\s*(.*)$", line)
+            if not km:
+                continue
+            key, val = km.group(1).lower(), km.group(2).strip().strip('"').lower()
+            if (section in ("commit", "tag") and key == "gpgsign" and val in ("true", "yes", "on", "1")) or \
+                    (section == "gpg" and key == "format" and val in ("openpgp", "ssh", "x509")) or \
+                    (section == "user" and key == "signingkey"):
+                out.append({"tool": "git signing", "file": rel, "line": i, "evidence": ("[%s] %s" % (section, raw.strip()))[:80],
+                            "note": NOTE})
     if os.path.basename(rel) == "package.json":
         try:
             data = json.loads(text)

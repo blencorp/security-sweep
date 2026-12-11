@@ -396,7 +396,7 @@ _p("pycryptodome-dsa", PY, r"\bDSA\.generate\s*\(", "fixed", algo="DSA", usage="
 _p("py-tls-protocol", PY, r"\bssl\.PROTOCOL_(TLSv1_[12]|TLSv1|SSLv23|SSLv3|SSLv2|TLS)\b(?!_)", "tlsmethod", 1)
 _p("py-tls-min", PY, r"\.minimum_version\s*=\s*ssl\.TLSVersion\.(TLSv1_[123]|TLSv1|SSLv3|MINIMUM_SUPPORTED)\b", "pytlsmin", 1)
 _p("py-tls-max", PY, r"\.maximum_version\s*=\s*ssl\.TLSVersion\.(TLSv1_[12]|TLSv1|SSLv3)\b", "tlsmax", 1)
-_p("py-tls-groups", PY, r"\.set_ecdh_curve\s*\(\s*" + _PYQ + r"([\w:.-]+)\1", "groups", 2)
+_p("py-tls-groups", PY, r"\.(?:set_ecdh_curve|set_groups)\s*\(\s*" + _PYQ + r"([\w:.-]+)\1", "groups", 2)
 
 
 # Names that are only cryptography in context: a JOSE alg string needs an
@@ -463,6 +463,8 @@ def _call_window(clean, start, limit=200):
             depth -= 1
             if depth < 0:
                 return clean[start:i]
+        elif c in "\n;" and depth <= 0:
+            return clean[start:i]  # the statement ended outside any call
     return clean[start:end]
 
 
