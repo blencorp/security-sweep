@@ -9,6 +9,7 @@ import filecmp
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,7 @@ if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 
 import pqc_sweep  # noqa: E402
-from pqcsweep import configs, facets, inventory, keys, patterns, rules, runtimes  # noqa: E402
+from pqcsweep import configs, facets, guard, inventory, keys, patterns, rules, runtimes  # noqa: E402
 
 PROBE_NODE22_NO_PQC = {
     "node": {"runtime": "node", "version": "22.11.0", "openssl": "3.0.15", "local": True, "command": "node",
@@ -1714,6 +1715,37 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("not a commit", out)
 
+    def test_renewed_certificate_is_not_a_new_finding(self):
+        with open(os.path.join(FIXTURES, "app", "certs", "server.crt")) as f:
+            pem = f.read()
+        e = self._repo({"certs/server.crt": pem})
+        _, scan = e.json("scan", "--repo", e.repo)
+        records = scan["findings"] + scan["inventory"]
+        self.assertTrue(any("expires " in r["evidence"] for r in records))
+        base_records = json.loads(json.dumps(records))
+        for r in base_records:  # the same certificate, issued with other dates
+            r["key"] = re.sub(r"expires \d{4}", "expires 1999", r["key"])
+            r["evidence"] = re.sub(r"expires \d{4}", "expires 1999", r["evidence"])
+        base = {"ref": "HEAD", "commit": "x" * 40, "records": base_records, "not_scanned": {}, "skipped": []}
+        self.assertEqual(guard.compare(base, scan)["regressions"], [])
+
+    def test_a_named_policy_moving_to_another_line_is_not_new(self):
+        e = self._repo({"infra/main.tf": 'resource "x" "y" {\n  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"\n}\n'})
+        self._write(e, "infra/main.tf", '# note\nresource "x" "y" {\n  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"\n}\n')
+        code, cmp = self._guard(e)
+        self.assertEqual((code, cmp["regressions"]), (0, []))
+
+    def test_project_in_a_subdirectory_of_the_repository(self):
+        e = self._repo({"svc/a.js": "crypto.createHash('sha256');\n"})
+        self._write(e, "svc/a.js", "crypto.createHash('sha1');\ncrypto.createHash('sha256');\n")
+        sub = os.path.join(e.repo, "svc")
+        code, out = e.run("scan", "--repo", sub, "--base", "HEAD", "--json")
+        cmp = json.loads(out)["comparison"]
+        self.assertEqual(code, 1)
+        self.assertEqual([(r["kind"], r["algorithm"], r["file"]) for r in cmp["regressions"]],
+                         [("new finding", "SHA-1", "a.js")])
+        self.assertEqual(cmp["moved"], 0)
+
     def test_scan_json_has_a_schema_version(self):
         e = self._repo({"src/a.js": "x;\n"})
         _, scan = e.json("scan", "--repo", e.repo)
@@ -1752,6 +1784,29 @@ class PythonTest(unittest.TestCase):
             ("py-tls-min", "TLS<1.3", "protocol"), ("jwt-alg", "RSA", "signature"),
             ("pycryptodome-cipher", "TDEA", "encryption"), ("pycryptodome-cipher", "AES", "encryption"),
             ("pycryptodome-ecb", "ECB", "encryption")])
+
+    def test_a_neighbouring_gcm_is_not_this_calls_mode(self):
+        src = "c1 = Cipher(algorithms.AES(k), modes.CBC(iv))\nc2 = Cipher(algorithms.AES(k), modes.GCM(iv))\n"
+        toks = [h[5] for h in patterns.scan_text(src, "py")[0]]
+        self.assertEqual(toks, ["AES", "aes-gcm"])
+
+    def test_the_probe_does_not_run_code_from_the_working_directory(self):
+        tmp = tempfile.mkdtemp(prefix="pqc-sweep-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        marker = os.path.join(tmp, "ran")
+        with open(os.path.join(tmp, "json.py"), "w") as f:
+            f.write("open(%r, 'w').close()\nraise SystemExit(0)\n" % marker)
+        env = {k: v for k, v in os.environ.items() if k != "PQC_SWEEP_PROBE"}
+        cwd = os.getcwd()
+        os.chdir(tmp)
+        try:
+            with mock.patch.dict(os.environ, env, clear=True):
+                res = runtimes.probe(python_cmd=sys.executable)
+        finally:
+            os.chdir(cwd)
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(res["python"].get("runtime"), "python")
+        self.assertNotIn("error", res["python"])
 
     def test_comments_and_strings_are_not_code(self):
         src = "# hashlib.md5()\nmsg = 'use hashlib.sha1() here'\ndoc = \"\"\"\nhashlib.md5()\n\"\"\"\nx = 1\n"

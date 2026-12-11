@@ -156,7 +156,7 @@ def _run(cmd, timeout):
 
 
 def _probe_json(cmd, flag, script, label, timeout):
-    out, err = _run(cmd + [flag, script], timeout)
+    out, err = _run(cmd + flag.split() + [script], timeout)
     if err:
         return {"runtime": label, "error": err, "command": " ".join(cmd)}
     try:
@@ -206,6 +206,11 @@ def probe(node_cmd=None, php_cmd=None, openssl_cmd=None, ssh_cmd=None, python_cm
     for key, cmd, flag, script, default in (("node", node_cmd, "-e", NODE_PROBE, "node"),
                                             ("php", php_cmd, "-r", PHP_PROBE, "php"),
                                             ("python", python_cmd, "-c", PY_PROBE, "python3")):
+        # Python gets -I (isolated): without it the current directory, which is
+        # usually the scanned project, is first on sys.path, and a json.py or
+        # ssl.py in the project would run during the scan.
+        if key == "python":
+            flag = "-I -c"
         if cmd:
             res[key] = _probe_json(shlex.split(cmd), flag, script, key, 600)
             res[key]["local"] = False

@@ -17,6 +17,7 @@ New files in a language the scan does not support are a warning (a
 regression with --strict-incomplete). A finding that only moved, to another
 line or another file, is not new."""
 
+import re
 import shutil
 import subprocess
 from collections import Counter
@@ -38,15 +39,25 @@ class GitSource:
         if r.returncode != 0:
             raise ValueError("--base %s is not a commit in %s" % (ref, repo))
         self.commit = r.stdout.decode().strip()
-        out = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-z", "-l", "--full-tree", self.commit],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+        # The project may be a subdirectory of the repository: paths are
+        # relative to it, as in the working-tree scan.
+        pr = subprocess.run(["git", "-C", repo, "rev-parse", "--show-prefix"], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+        prefix = pr.stdout.decode("utf-8", "replace").strip() if pr.returncode == 0 else ""
+        lt = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-z", "-l", "--full-tree", self.commit],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if lt.returncode != 0:
+            raise ValueError("--base %s: git could not list the files: %s" % (
+                ref, lt.stderr.decode("utf-8", "replace").strip() or "exit %d" % lt.returncode))
         self.entries = {}
-        for rec in out.decode("utf-8", "replace").split("\0"):
+        for rec in lt.stdout.decode("utf-8", "replace").split("\0"):
             if not rec:
                 continue
             meta, path = rec.split("\t", 1)
+            if not path.startswith(prefix):
+                continue
             mode, typ, sha, size = meta.split()
-            self.entries[path] = (mode, typ, sha, int(size) if size.isdigit() else 0)
+            self.entries[path[len(prefix):]] = (mode, typ, sha, int(size) if size.isdigit() else 0)
         self._batch = None
 
     def files(self, exclude=()):
@@ -110,6 +121,13 @@ def _brief(f):
             "line": f["line"], "evidence": f["evidence"], "pattern": f["pattern"]}
 
 
+def _gkey(f):
+    """A finding's key for comparison. A certificate's evidence carries its
+    expiry date, so renewing one (same key, new dates) must not look like a
+    new finding."""
+    return re.sub(r", expires [^,)]*", "", f["key"])
+
+
 def _fileless(key):
     pid, _, algo, ev = key.split("|", 3)
     return (pid, algo, ev)
@@ -120,12 +138,12 @@ def compare(base, head, strict_incomplete=False):
     head_records = head["findings"] + head["inventory"]
     by_key_head = {}
     for f in head_records:
-        by_key_head.setdefault(f["key"], f)
+        by_key_head.setdefault(_gkey(f), f)
     by_key_base = {}
     for f in base["records"]:
-        by_key_base.setdefault(f["key"], f)
-    new = Counter(f["key"] for f in head_records) - Counter(f["key"] for f in base["records"])
-    gone = Counter(f["key"] for f in base["records"]) - Counter(f["key"] for f in head_records)
+        by_key_base.setdefault(_gkey(f), f)
+    new = Counter(_gkey(f) for f in head_records) - Counter(_gkey(f) for f in base["records"])
+    gone = Counter(_gkey(f) for f in base["records"]) - Counter(_gkey(f) for f in head_records)
 
     # A record that only moved to another file is not new.
     moved = 0
@@ -167,9 +185,15 @@ def compare(base, head, strict_incomplete=False):
                 warnings.append("%s:%d: %s added to %s as %s" % (f["file"], f["line"], m["name"],
                                                                   f["evidence"].split()[0], m["class"]))
 
-    base_skipped = {(s["path"], s["reason"]) for s in base["skipped"]}
+    # A skipped entry may carry a line number ("main.tf:3"): an edit above it
+    # moves it, which is not a new file the scan cannot inspect.
+    def _skip_key(s):
+        return (re.sub(r":\d+$", "", s["path"]), s["reason"])
+    base_skipped = Counter(_skip_key(s) for s in base["skipped"])
     for s in head["coverage"]["skipped"]:
-        if (s["path"], s["reason"]) not in base_skipped:
+        if base_skipped[_skip_key(s)] > 0:
+            base_skipped[_skip_key(s)] -= 1
+        else:
             regressions.append({"kind": "not inspected", "file": s["path"], "evidence": s["reason"], "line": 0,
                                 "algorithm": "-", "class": "-", "usage": "-", "pattern": "-", "count": 1})
     for lang, n in sorted(head["coverage"]["not_scanned"].items()):

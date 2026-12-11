@@ -448,6 +448,22 @@ def tls_enabled(kind, m, group):
     return " ".join(keep)
 
 
+def _call_window(clean, start, limit=200):
+    """The text after a match up to where the call that holds it closes, so a
+    neighbouring statement's mode (GCM) is not read as this call's mode."""
+    depth = 0
+    end = min(len(clean), start + limit)
+    for i in range(start, end):
+        c = clean[i]
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth < 0:
+                return clean[start:i]
+    return clean[start:end]
+
+
 def g_rank_ok(v, name):
     """For a Python minimum_version: is version v still allowed?"""
     if name == "MINIMUM_SUPPORTED":
@@ -631,7 +647,7 @@ def scan_text(text, lang):
             if p["kind"] == "pycipher":
                 # The key decides the AES size in these APIs; the mode is in
                 # the call or next to it.
-                near = clean[m.start():m.start() + 200]
+                near = _call_window(clean, m.start())
                 if tok in ("AESGCM",) or (tok in ("AES", "AES128", "AES256") and re.search(r"modes\.GCM\b|MODE_GCM\b", near)):
                     tok = "aes-gcm"
             if p["id"] == "sodium-aead-aes":
