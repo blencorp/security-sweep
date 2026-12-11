@@ -401,7 +401,9 @@ def _rule(kind, m, p):
         return rules.tls_rule(rank), "protocol"
     if kind == "groups":
         from .configs import _groups
-        a = _groups(g, r":")
+        a, unknown = _groups(g, r":")
+        if unknown:  # never classify a list by its known part while a name in it is unknown
+            return "unrecognized:" + unknown[0], "key-establishment"
         return (a, "key-establishment") if a else (None, None)
     if kind == "curve":
         n = g.lower()

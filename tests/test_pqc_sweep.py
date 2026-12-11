@@ -1409,6 +1409,12 @@ class SshPhase0Test(unittest.TestCase):
         self.assertEqual([f["algorithm"] for f in scan["findings"]], ["unrecognized:mlkemBOGUS"])
         self.assertEqual(scan["status"], "INCOMPLETE")
 
+    def test_node_ecdh_curve_list(self):
+        hits, _ = patterns.scan_text("tls.createSecureContext({ecdhCurve: 'X25519MLKEM768:prime256v1'});\n", "js")
+        self.assertEqual(hits[0][2], "HYBRID-KEM")
+        hits, _ = patterns.scan_text("tls.createSecureContext({ecdhCurve: 'X25519:mlkemBOGUS'});\n", "js")
+        self.assertEqual(hits[0][2], "unrecognized:mlkemBOGUS")
+
     def test_every_member_is_recorded(self):
         e = self._project({"etc/ssh/sshd_config": "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"})
         scan = self._scan(e)
