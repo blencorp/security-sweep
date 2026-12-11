@@ -227,7 +227,7 @@ def main():
 
         run([PQC, "scan", "--repo", "."], app, env)
         out = drop_paths(run([PQC, "plan", "--repo", "."], app, env), tmp)
-        keep = gaps(out, ("## 1.", "Traffic recorded", "F5:", "## 2.", "Classical signature", "F4:", "## 3.", "Symmetric", "F8:"))
+        keep = gaps(out, ("## 1.", "NIST says these", "F6:", "## 2.", "Traffic recorded", "F5:", "## 3.", "Classical signature", "F4:", "## 4.", "Symmetric"))
         render("pqc-sweep-plan", "pqc-sweep plan", shot("pqc_sweep.py plan --repo .", keep))
 
         run([PQC, "plan", "--repo", ".", "--fix", "F8", "--approve", "migration"], app, env)

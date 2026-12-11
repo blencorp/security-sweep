@@ -1302,7 +1302,7 @@ class SshConfigTest(unittest.TestCase):
     def test_signature_lists(self):
         self.assertEqual(self._found("HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512\n"),
                          [("ssh-sig", "EdDSA")])
-        self.assertEqual(self._found("PubkeyAcceptedKeyTypes ssh-dss\n"), [("ssh-sig", "DSA")])
+        self.assertEqual(self._found("PubkeyAcceptedKeyTypes ssh-dss\n"), [("ssh-sig", "DSA"), ("ssh-sha1", "SHA-1")])
         self.assertEqual(self._found("PubkeyAcceptedAlgorithms webauthn-sk-ecdsa-sha2-nistp256@openssh.com\n"),
                          [("ssh-sig", "ECDSA")])
 
@@ -1381,6 +1381,132 @@ class SshConfigTest(unittest.TestCase):
         self.assertEqual(plans[0]["readiness"]["state"], "unknown")
 
 
+class SshPhase0Test(unittest.TestCase):
+    """Exact names, list members, SHA-1 by role and check rules for OpenSSH lists."""
+
+    def _project(self, files, probe=PROBE_SSH_MLKEM):
+        return SshConfigTest._project(self, files, probe)
+
+    def _scan(self, e):
+        _, scan = e.json("scan", "--repo", e.repo)
+        return scan
+
+    def _fix(self, e, scan, pred, edit_from, edit_to, rel="etc/ssh/sshd_config"):
+        f = [x for x in scan["findings"] if pred(x)][0]
+        code, out = e.run("plan", "--repo", e.repo, "--fix", f["id"], "--approve", "migration")
+        self.assertEqual(code, 0, out)
+        e.edit(rel, edit_from, edit_to)
+        _, res = e.json("check", f["id"], "--repo", e.repo, "--tests", "pass")
+        return res
+
+    def test_invented_names_are_unrecognised(self):
+        self.assertEqual(configs.scan_ssh("KexAlgorithms mlkemBOGUS\n")[0][2], "unrecognized:mlkemBOGUS")
+        self.assertIsNone(rules.group_algo("mlkemBOGUS"))
+        self.assertIsNone(rules.keytype("mlkemBOGUS")[0])
+        e = self._project({"nginx/s.conf": "ssl_ecdh_curve X25519MLKEM768:mlkemBOGUS;\n"})
+        scan = self._scan(e)
+        self.assertEqual([f["algorithm"] for f in scan["findings"]], ["unrecognized:mlkemBOGUS"])
+        self.assertEqual(scan["status"], "INCOMPLETE")
+
+    def test_every_member_is_recorded(self):
+        e = self._project({"etc/ssh/sshd_config": "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"})
+        scan = self._scan(e)
+        d = scan["inventory"][0]
+        self.assertEqual([(m["name"], m["class"]) for m in d["members"]],
+                         [("mlkem768x25519-sha256", "hybrid"), ("curve25519-sha256", "quantum-vulnerable")])
+        self.assertEqual(scan["findings"], [], "a classical fallback after a hybrid is the recommended setup")
+        _, hit = e.json("scan", "--repo", e.repo, "--algorithm", "curve25519-sha256")
+        self.assertEqual(len(hit["inventory"]), 1)
+
+    def test_weak_fallback_is_its_own_finding(self):
+        hits = configs.scan_ssh("KexAlgorithms mlkem768x25519-sha256,diffie-hellman-group1-sha1\n")
+        self.assertEqual([(h[0], h[2], h[3]) for h in hits],
+                         [("ssh-kex", "HYBRID-KEM", "key-establishment"), ("ssh-sha1", "SHA-1", "hash")])
+        hits = configs.scan_ssh("Ciphers aes256-gcm@openssh.com,3des-cbc\n")
+        self.assertEqual([(h[0], h[2]) for h in hits], [("ssh-cipher", "AES"), ("ssh-member", "TDEA")])
+
+    def test_sha1_by_role(self):
+        server = configs.scan_ssh("HostKeyAlgorithms ssh-rsa\nPubkeyAcceptedAlgorithms ssh-rsa\n", server=True)
+        client = configs.scan_ssh("HostKeyAlgorithms ssh-rsa\nPubkeyAcceptedAlgorithms ssh-rsa\n", server=False)
+        sha = lambda hits: [h[3] for h in hits if h[0] == "ssh-sha1"]  # noqa: E731
+        self.assertEqual(sha(server), ["signature", "signature-verification"])
+        self.assertEqual(sha(client), ["signature-verification", "signature"])
+        e = self._project({"etc/ssh/sshd_config": "HostKeyAlgorithms ssh-rsa\n", ".ssh/config": "HostKeyAlgorithms ssh-rsa\n"})
+        scan = self._scan(e)
+        cls = {(f["file"], f["algorithm"]): f["class"] for f in scan["findings"]}
+        self.assertEqual(cls[("etc/ssh/sshd_config", "SHA-1")], "disallowed")
+        self.assertEqual(cls[(".ssh/config", "SHA-1")], "legacy-use")
+
+    def test_append_list_keeps_operator_and_reports_the_weak_member(self):
+        hits = configs.scan_ssh("KexAlgorithms +mlkem768x25519-sha256,diffie-hellman-group14-sha256\n")
+        self.assertEqual((hits[0][0], hits[0][2], hits[0][5]),
+                         ("ssh-kex-added", "DH", "+mlkem768x25519-sha256,diffie-hellman-group14-sha256"))
+
+    def test_appending_the_target_is_not_a_migration(self):
+        e = self._project({"etc/ssh/sshd_config": "KexAlgorithms curve25519-sha256\n"})
+        res = self._fix(e, self._scan(e), lambda f: f["algorithm"] == "ECDH",
+                        "KexAlgorithms curve25519-sha256", "KexAlgorithms +mlkem768x25519-sha256")
+        self.assertNotEqual(res["status"], "migrated")
+
+    def test_removing_ntru_is_only_for_review(self):
+        e = self._project({"etc/ssh/sshd_config": "KexAlgorithms -sntrup761x25519-sha512*\n"})
+        scan = self._scan(e)
+        self.assertEqual([f["algorithm"] for f in scan["findings"]], ["SSH-NTRU-KEX-REMOVED"])
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual(plans[0]["status"], "inventory only")
+        self.assertNotIn("target", plans[0])
+
+    def test_unremoving_mlkem_keeps_other_exclusions(self):
+        conf = "KexAlgorithms -mlkem768x25519-sha256,diffie-hellman-group1-sha1\n"
+        pred = lambda f: f["algorithm"] == "SSH-PQ-KEX-REMOVED"  # noqa: E731
+        e = self._project({"etc/ssh/sshd_config": conf})
+        res = self._fix(e, self._scan(e), pred, conf, "KexAlgorithms -diffie-hellman-group1-sha1\n")
+        self.assertEqual(res["status"], "migrated")
+        e = self._project({"etc/ssh/sshd_config": conf})
+        res = self._fix(e, self._scan(e), pred, conf, "KexAlgorithms ^mlkem768x25519-sha256\n")
+        self.assertEqual(res["status"], "exclusions_changed")
+        e = self._project({"etc/ssh/sshd_config": "Port 22\nKexAlgorithms -mlkem*\n"})
+        res = self._fix(e, self._scan(e), pred, "KexAlgorithms -mlkem*\n", "")
+        self.assertEqual(res["status"], "migrated")
+
+    def test_removing_a_member_with_its_sha1(self):
+        conf = "HostKeyAlgorithms ssh-ed25519,ssh-dss\n"
+        e = self._project({"etc/ssh/sshd_config": conf})
+        scan = self._scan(e)
+        self.assertEqual(sorted(f["pattern"] for f in scan["findings"]), ["ssh-member", "ssh-sha1", "ssh-sig"])
+        res = self._fix(e, scan, lambda f: f["pattern"] == "ssh-member", conf, "HostKeyAlgorithms ssh-ed25519\n")
+        self.assertEqual(res["status"], "migrated")
+
+    def test_removing_the_preferred_sha1_member_may_change_preference(self):
+        conf = "HostKeyAlgorithms ssh-rsa,ssh-ed25519\n"
+        e = self._project({"etc/ssh/sshd_config": conf})
+        res = self._fix(e, self._scan(e), lambda f: f["pattern"] == "ssh-sha1", conf, "HostKeyAlgorithms ssh-ed25519\n")
+        self.assertEqual(res["status"], "migrated")
+
+    def test_removing_a_member_must_not_touch_the_rest(self):
+        conf = "HostKeyAlgorithms ssh-ed25519,ssh-dss\n"
+        e = self._project({"etc/ssh/sshd_config": conf})
+        res = self._fix(e, self._scan(e), lambda f: f["pattern"] == "ssh-member", conf, "HostKeyAlgorithms ecdsa-sha2-nistp256\n")
+        self.assertNotEqual(res["status"], "migrated")
+
+    def test_cipher_and_mac_lists(self):
+        conf = "Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com\nMACs hmac-sha1,hmac-sha2-256\n"
+        e = self._project({"etc/ssh/sshd_config": conf})
+        scan = self._scan(e)
+        got = {(f["pattern"], f["algorithm"], f["class"]) for f in scan["findings"]}
+        self.assertIn(("ssh-cipher", "CHACHA20", "not-approved"), got)
+        self.assertIn(("ssh-mac", "HMAC-SHA-1", "deprecated"), got)
+        res = self._fix(e, scan, lambda f: f["pattern"] == "ssh-cipher", "Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
+                        "Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com")
+        self.assertEqual(res["status"], "migrated", res)
+
+    def test_disallowed_comes_first(self):
+        e = self._project({"etc/ssh/sshd_config": "KexAlgorithms curve25519-sha256\nCiphers 3des-cbc\n"})
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual([p["algorithm"] for p in plans], ["TDEA", "ECDH"])
+
+
 class PlanPriorityTest(unittest.TestCase):
     def test_key_establishment_then_signatures_then_the_rest(self):
         e = Env("app")
@@ -1390,11 +1516,12 @@ class PlanPriorityTest(unittest.TestCase):
         self.assertEqual(sorted(p["id"] for p in plans), sorted(f["id"] for f in scan["findings"]))
         tiers = [p["priority"] for p in plans]
         self.assertEqual(tiers, sorted(tiers))
-        usage = {p["usage"]: p["priority"] for p in plans}
-        self.assertEqual((usage["key-establishment"], usage["protocol"], usage["undetermined"]), (1, 1, 1))
-        self.assertEqual(usage["signature"], 2)
-        self.assertEqual((usage["hash"], usage["encryption"]), (3, 3))
-        for t in (1, 2, 3):
+        usage = {p["usage"]: p["priority"] for p in plans if p["class"] != "disallowed"}
+        self.assertEqual([p["algorithm"] for p in plans if p["priority"] == 1], ["TDEA"])
+        self.assertEqual((usage["key-establishment"], usage["protocol"], usage["undetermined"]), (2, 2, 2))
+        self.assertEqual(usage["signature"], 3)
+        self.assertEqual(usage["hash"], 4)
+        for t in (1, 2, 3, 4):
             ids = [int(p["id"][1:]) for p in plans if p["priority"] == t]
             self.assertEqual(ids, sorted(ids), "scan order (and IDs) kept within a tier")
 
@@ -1404,8 +1531,8 @@ class PlanPriorityTest(unittest.TestCase):
         e.run("scan", "--repo", e.repo)
         _, out = e.run("plan", "--repo", e.repo)
         heads = [l for l in out.splitlines() if l.startswith("## ")]
-        self.assertEqual(heads, ["## 1. Key establishment and TLS versions first", "## 2. Signatures next",
-                                 "## 3. Hashes, MACs and ciphers"])
+        self.assertEqual(heads, ["## 1. Already disallowed", "## 2. Key establishment and TLS versions",
+                                 "## 3. Signatures", "## 4. Hashes, MACs and ciphers"])
         self.assertIn("EO 14412", out)
 
     def test_single_fix_has_no_heading(self):

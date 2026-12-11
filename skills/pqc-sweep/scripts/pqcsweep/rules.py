@@ -36,6 +36,8 @@ def needs_attention(cls):
 
 def deadlines(usage):
     d = load()["deadlines"]
+    if usage == "signature-verification":
+        usage = "signature"
     if usage in d:
         return [d[usage]["federal"], d[usage]["nist"]]
     if usage == "undetermined":
@@ -141,11 +143,11 @@ def keytype(name):
         return "ECDH", "key-establishment"
     if n in ("dh", "dhx"):
         return "DH", "key-establishment"
-    if n.startswith("ml-kem") or n.startswith("mlkem"):
+    if re.match(r"^ml-?kem(?:-?(?:512|768|1024))?$", n):
         return "ML-KEM", "key-establishment"
-    if n.startswith("ml-dsa") or n.startswith("mldsa"):
+    if re.match(r"^ml-?dsa(?:-?(?:44|65|87))?$", n):
         return "ML-DSA", "signature"
-    if n.startswith("slh-dsa") or n.startswith("slhdsa"):
+    if re.match(r"^slh-?dsa(?:-[\w-]+)?$", n):
         return "SLH-DSA", "signature"
     return None, None
 
@@ -200,48 +202,104 @@ def tls_rule(lowest_rank):
     return "TLS1.3" if lowest_rank is not None and lowest_rank >= 5 else "TLS<1.3"
 
 
+# TLS group names as `openssl list -all-tls-groups` (OpenSSL 4.1) prints them,
+# plus the curve aliases nginx and Apache accept. Exact names only: an invented
+# name ('mlkemBOGUS') is reported as unrecognised, never as a near match.
+TLS_GROUPS = {
+    "x25519": "ECDH", "x448": "ECDH", "secp256r1": "ECDH", "prime256v1": "ECDH", "p-256": "ECDH", "p256": "ECDH",
+    "secp384r1": "ECDH", "p-384": "ECDH", "p384": "ECDH", "secp521r1": "ECDH", "p-521": "ECDH", "p521": "ECDH",
+    "secp256k1": "ECDH", "secp224r1": "ECDH", "secp192r1": "ECDH", "prime192v1": "ECDH",
+    "brainpoolp256r1": "ECDH", "brainpoolp384r1": "ECDH", "brainpoolp512r1": "ECDH",
+    "brainpoolp256r1tls13": "ECDH", "brainpoolp384r1tls13": "ECDH", "brainpoolp512r1tls13": "ECDH",
+    "curvesm2": "ECDH",
+    "ffdhe2048": "DH", "ffdhe3072": "DH", "ffdhe4096": "DH", "ffdhe6144": "DH", "ffdhe8192": "DH",
+    "mlkem512": "ML-KEM", "mlkem768": "ML-KEM", "mlkem1024": "ML-KEM",
+    "x25519mlkem768": "HYBRID-KEM", "secp256r1mlkem768": "HYBRID-KEM", "secp384r1mlkem1024": "HYBRID-KEM",
+    "curvesm2mlkem768": "HYBRID-KEM",
+}
+
+
 def group_algo(name):
-    """TLS key-exchange group name -> rule."""
+    """TLS key-exchange group name -> rule; '' for 'auto' (the library's
+    default list); None if not recognised."""
     n = name.strip().lower()
-    if "mlkem" in n or "ml-kem" in n or "kyber" in n:
-        return "HYBRID-KEM" if re.search(r"x25519|x448|secp|p256|p384|p-256|p-384|curve", n) else "ML-KEM"
-    if n.startswith("ffdhe"):
-        return "DH"
-    if n in ("auto",):
-        return None
-    if re.match(r"^(x25519|x448|prime256v1|secp\d+[rk]1|p-?\d+|brainpool\w*)$", n):
-        return "ECDH"
-    return None
+    if n == "auto":
+        return ""
+    return TLS_GROUPS.get(n)
 
 
 # ------------------------------------------------------------------ OpenSSH
 
+# OpenSSH algorithm names as `ssh -Q kex`, `ssh -Q key`, `ssh -Q sig`,
+# `ssh -Q cipher` and `ssh -Q mac` (OpenSSH 10.3p1) print them. Exact names
+# only. 'sha1' marks names whose exchange hash or signature uses SHA-1.
+SSH_KEX = {
+    "diffie-hellman-group1-sha1": ("DH", True), "diffie-hellman-group14-sha1": ("DH", True),
+    "diffie-hellman-group14-sha256": ("DH", False), "diffie-hellman-group16-sha512": ("DH", False),
+    "diffie-hellman-group18-sha512": ("DH", False), "diffie-hellman-group-exchange-sha1": ("DH", True),
+    "diffie-hellman-group-exchange-sha256": ("DH", False),
+    "ecdh-sha2-nistp256": ("ECDH", False), "ecdh-sha2-nistp384": ("ECDH", False), "ecdh-sha2-nistp521": ("ECDH", False),
+    "curve25519-sha256": ("ECDH", False), "curve25519-sha256@libssh.org": ("ECDH", False),
+    "sntrup761x25519-sha512": ("SNTRUP761-HYBRID", False), "sntrup761x25519-sha512@openssh.com": ("SNTRUP761-HYBRID", False),
+    "mlkem768x25519-sha256": ("HYBRID-KEM", False),
+}
+# Protocol markers that can appear in a KexAlgorithms list but are not key exchanges.
+SSH_KEX_MARKERS = ("ext-info-c", "ext-info-s", "kex-strict-c-v00@openssh.com", "kex-strict-s-v00@openssh.com")
+SSH_SIG = {
+    "ssh-ed25519": ("EdDSA", False), "ssh-ed25519-cert-v01@openssh.com": ("EdDSA", False),
+    "sk-ssh-ed25519@openssh.com": ("EdDSA", False), "sk-ssh-ed25519-cert-v01@openssh.com": ("EdDSA", False),
+    "ecdsa-sha2-nistp256": ("ECDSA", False), "ecdsa-sha2-nistp384": ("ECDSA", False),
+    "ecdsa-sha2-nistp521": ("ECDSA", False), "ecdsa-sha2-nistp256-cert-v01@openssh.com": ("ECDSA", False),
+    "ecdsa-sha2-nistp384-cert-v01@openssh.com": ("ECDSA", False),
+    "ecdsa-sha2-nistp521-cert-v01@openssh.com": ("ECDSA", False),
+    "sk-ecdsa-sha2-nistp256@openssh.com": ("ECDSA", False), "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com": ("ECDSA", False),
+    "webauthn-sk-ecdsa-sha2-nistp256@openssh.com": ("ECDSA", False),
+    "ssh-rsa": ("RSA", True), "ssh-rsa-cert-v01@openssh.com": ("RSA", True),
+    "rsa-sha2-256": ("RSA", False), "rsa-sha2-512": ("RSA", False),
+    "rsa-sha2-256-cert-v01@openssh.com": ("RSA", False), "rsa-sha2-512-cert-v01@openssh.com": ("RSA", False),
+    # Removed from current OpenSSH, still found in old configs.
+    "ssh-dss": ("DSA", True), "ssh-dss-cert-v01@openssh.com": ("DSA", True),
+}
+SSH_CIPHER = {
+    "3des-cbc": "TDEA", "aes128-cbc": "AES", "aes192-cbc": "AES", "aes256-cbc": "AES", "aes128-ctr": "AES",
+    "aes192-ctr": "AES", "aes256-ctr": "AES", "aes128-gcm@openssh.com": "AES", "aes256-gcm@openssh.com": "AES",
+    "chacha20-poly1305@openssh.com": "CHACHA20",
+    # Removed from current OpenSSH, still found in old configs.
+    "arcfour": "RC4", "arcfour128": "RC4", "arcfour256": "RC4", "blowfish-cbc": "BLOWFISH",
+}
+SSH_MAC = {
+    "hmac-sha1": "HMAC-SHA-1", "hmac-sha1-96": "HMAC-SHA-1", "hmac-sha1-etm@openssh.com": "HMAC-SHA-1",
+    "hmac-sha1-96-etm@openssh.com": "HMAC-SHA-1",
+    "hmac-sha2-256": "HMAC-SHA-2", "hmac-sha2-512": "HMAC-SHA-2", "hmac-sha2-256-etm@openssh.com": "HMAC-SHA-2",
+    "hmac-sha2-512-etm@openssh.com": "HMAC-SHA-2",
+    "hmac-md5": "HMAC-MD5", "hmac-md5-96": "HMAC-MD5", "hmac-md5-etm@openssh.com": "HMAC-MD5",
+    "hmac-md5-96-etm@openssh.com": "HMAC-MD5",
+    "umac-64@openssh.com": "UMAC", "umac-128@openssh.com": "UMAC", "umac-64-etm@openssh.com": "UMAC",
+    "umac-128-etm@openssh.com": "UMAC",
+}
+
+
 def ssh_kex_algo(name):
-    """OpenSSH KexAlgorithms name -> rule; '' for names that are protocol
-    markers, not key exchanges; None if not recognised."""
-    n = name.strip().lower().rstrip("*")
-    if n.startswith(("ext-info-", "kex-strict-")):
+    """OpenSSH KexAlgorithms name -> rule; '' for protocol markers; None if not recognised."""
+    n = name.strip().lower()
+    if n in SSH_KEX_MARKERS:
         return ""
-    if n.startswith("mlkem"):
-        return "HYBRID-KEM" if re.search(r"x25519|nistp", n) else "ML-KEM"
-    if n.startswith("sntrup761x25519-sha512"):
-        return "SNTRUP761-HYBRID"
-    if n.startswith(("curve25519-sha256", "curve448-sha512", "ecdh-sha2-nistp")):
-        return "ECDH"
-    if n.startswith("diffie-hellman-group"):
-        return "DH"
-    return None
+    return SSH_KEX.get(n, (None, False))[0]
 
 
 def ssh_sig_algo(name):
     """OpenSSH host key / public key algorithm name -> rule, or None."""
-    n = name.strip().lower().rstrip("*")
-    if n.startswith(("ssh-ed25519", "sk-ssh-ed25519", "ssh-ed448")):
-        return "EdDSA"
-    if n.startswith(("ecdsa-sha2-nistp", "sk-ecdsa-sha2-nistp", "webauthn-sk-ecdsa-sha2-nistp")):
-        return "ECDSA"
-    if n.startswith(("rsa-sha2-256", "rsa-sha2-512", "ssh-rsa")):
-        return "RSA"
-    if n.startswith("ssh-dss"):
-        return "DSA"
-    return None
+    return SSH_SIG.get(name.strip().lower(), (None, False))[0]
+
+
+def ssh_uses_sha1(name):
+    n = name.strip().lower()
+    return (SSH_KEX.get(n) or SSH_SIG.get(n) or (None, False))[1]
+
+
+def ssh_cipher_algo(name):
+    return SSH_CIPHER.get(name.strip().lower())
+
+
+def ssh_mac_algo(name):
+    return SSH_MAC.get(name.strip().lower())

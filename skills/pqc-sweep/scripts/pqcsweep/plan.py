@@ -15,19 +15,6 @@ from . import inventory, rules, runtimes, snapshot, state
 
 KEY_SOURCES = ("private-key", "certificate", "public-key", "ssh-public-key", "pem")
 
-# What check requires of the replacement: an algorithm from this list, used
-# the same way (encryption, not decryption), at the changed call site, and
-# where the target names parameters, a token that has them (AES-256-GCM).
-TARGETS = {
-    "hash": {"algorithms": ["SHA-256", "SHA-384", "SHA-512", "SHA-3"],
-             "token": r"(?i)^(?:sha-?(?:256|384|512)|sha512[-/]?256|sha3-?(?:256|384|512))$"},
-    "mac": {"algorithms": ["HMAC-SHA-2", "HMAC-SHA-3"],
-            "token": r"(?i)^(?:hmac)?(?:sha-?(?:256|384|512)|sha3-?(?:256|384|512))$"},
-    "encryption": {"algorithms": ["AES"], "token": r"(?i)^(?:id-)?aes-?256-gcm$"},
-    "protocol": {"algorithms": ["TLS1.3"]},
-    "key-establishment": {"algorithms": ["ML-KEM", "HYBRID-KEM"]},
-    "signature": {"algorithms": ["ML-DSA", "SLH-DSA"]},
-}
 # Patterns that are the same kind of call site, so a replacement may switch
 # between them (md5() -> hash('sha256', ...)). Key establishment and
 # signatures change API shape, so for them any pattern at the site counts.
@@ -155,32 +142,37 @@ def plan_one(f, scan, usage=None):
             p["why"] = ("%s can sign or establish keys; the code here does not say which. Find out, then re-plan with "
                         "--usage signature or --usage key-establishment." % f["algorithm"])
         return p
+    route = usage
     if f["source"] == "ssh-config":
         blocked = _ssh_blocked(f, usage)
         if blocked:
             p["status"] = "blocked"
             p["why"] = blocked
             return p
-    mig = rules.load()["migrations"].get("ssh-key-establishment" if f["source"] == "ssh-config" else usage)
+        if f["pattern"] == "ssh-kex-removed-ntru":
+            p["status"] = "inventory only"
+            p["why"] = rules.algo(f["algorithm"])["status"] + ". No change is recommended; this is for review."
+            p["footprint"] = []
+            return p
+        route = _ssh_route(f)
+    elif usage == "key-establishment" and f["source"] == "config":
+        route = "tls-key-establishment"
+    mig = rules.load()["migrations"].get(route)
     if not mig:
         p["status"] = "blocked"
         p["why"] = "No migration rule for usage '%s'." % usage
         return p
     p["target"] = mig["target"]
-    p["target_algorithms"] = TARGETS.get(usage, {}).get("algorithms", [])
-    p["target_token"] = TARGETS.get(usage, {}).get("token")
+    p["target_algorithms"] = (mig.get("check") or {}).get("algorithms", [])
+    p["target_token"] = (mig.get("check") or {}).get("token")
     p["compatibility"] = mig["interop"]
     if mig.get("note"):
         p["note"] = mig["note"]
     cap = mig["runtime_needs"][0] if mig["runtime_needs"] else None
     if usage == "protocol" and f.get("note", "").startswith("TLS 1.3 is already enabled"):
         p["target"] = "optional: allow only TLS 1.3 (TLS 1.3 is already supported)"
-    if f["pattern"] == "ssh-kex-removed":
-        p["target"] = ("keep mlkem768x25519-sha256 available: stop removing it (for example, '^mlkem768x25519-sha256' "
-                       "puts it first instead)")
-    if usage == "key-establishment" and f["source"] == "config":
-        cap = "tls-hybrid"
-        p["target"] = "a hybrid ML-KEM group such as X25519MLKEM768, listed first, keeping a classical group as fallback"
+    if f["pattern"] in ("ssh-member", "ssh-sha1"):
+        p["target"] = "remove %s from %s, changing nothing else on the line" % (f["member"], f["keyword"])
     rt = _runtime_for(f)
     ready = _readiness(rt, cap, scan["runtimes"]["declared"], scan["runtimes"]["probes"])
     p["readiness"] = ready
@@ -194,22 +186,41 @@ def plan_one(f, scan, usage=None):
     return p
 
 
+def _ssh_route(f):
+    """Which rules.json migration an OpenSSH finding takes."""
+    if f["pattern"] == "ssh-kex-removed":
+        return "ssh-kex-unremove"
+    if f["pattern"] in ("ssh-member", "ssh-sha1"):
+        return "ssh-remove-algorithm"
+    if f["pattern"].startswith("ssh-cipher"):
+        return "ssh-cipher-first"
+    if f["pattern"].startswith("ssh-mac"):
+        return "ssh-mac-first"
+    return "ssh-key-establishment"
+
+
 def _ssh_blocked(f, usage):
-    if usage == "signature":
-        return ("OpenSSH has no post-quantum signature algorithm yet (\"OpenSSH will add support for post-quantum "
-                "signature algorithms in the future\", OpenSSH post-quantum page). Host and user keys are replaced "
-                "through your key management once it does; pqc-sweep never creates or reads keys.")
-    if f["pattern"] == "ssh-kex-added":
+    if f["pattern"] in ("ssh-member", "ssh-sha1", "ssh-kex-removed"):
+        return None
+    if f["pattern"].endswith("-added"):
         return ("'+' adds %s to the default list of the OpenSSH version in use, so that version's default stays "
                 "preferred and the repository does not show what it is. Removing the added algorithm is a decision "
                 "about the peers that need it; check which do first." % f["algorithm"])
+    if usage in ("signature", "signature-verification"):
+        return ("OpenSSH has no post-quantum signature algorithm yet (\"OpenSSH will add support for post-quantum "
+                "signature algorithms in the future\", OpenSSH post-quantum page). Host and user keys are replaced "
+                "through your key management once it does; pqc-sweep never creates or reads keys.")
     return None
 
 
 def priority(p):
-    """1-based tier from rules.json 'priorities'; the last tier takes every
-    usage the others do not name."""
+    """1-based tier from rules.json 'priorities': a tier naming the finding's
+    class wins (already disallowed comes first), then one naming its usage;
+    the last tier takes the rest."""
     tiers = rules.load()["priorities"]
+    for i, t in enumerate(tiers, 1):
+        if p["class"] in t.get("classes", []):
+            return i
     for i, t in enumerate(tiers, 1):
         if p["usage"] in t["usages"]:
             return i
@@ -217,8 +228,9 @@ def priority(p):
 
 
 def plan_all(scan):
-    """Plans in priority order (key establishment, then signatures, then the
-    rest), keeping the scan's order, and so its IDs, within a tier."""
+    """Plans in priority order (already disallowed, key establishment,
+    signatures, the rest), keeping the scan's order, and so its IDs, within a
+    tier."""
     plans = [plan_one(f, scan) for f in scan["findings"]]
     for p in plans:
         p["priority"] = priority(p)

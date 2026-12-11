@@ -19,17 +19,20 @@
 ## Configuration
 
 - nginx: `ssl_protocols`, `ssl_ecdh_curve`, `ssl_conf_command Groups|Curves`
+- TLS group names must be exact (`openssl list -all-tls-groups`, plus aliases such as `prime256v1`); an unknown name is reported as unrecognised. The OpenSSL probe shows what the library supports, not what the server application negotiates.
 - Apache httpd: `SSLProtocol` (with `all`, `+` and `-` arithmetic), `SSLOpenSSLConfCmd Groups|Curves`
 - Caddy: `protocols`, `curves`
 - Files: `*.conf` (and `.conf.template`, `.conf.j2`, `.conf.tmpl`, `.vhost`), `Caddyfile`, and anything under `nginx/`, `apache2/`, `httpd/`, `conf.d/`, `sites-available/`, `sites-enabled/`
 
 ## OpenSSH configuration
 
-- `KexAlgorithms`, and the signature lists `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` (`PubkeyAcceptedKeyTypes`), `CASignatureAlgorithms` and `HostbasedAcceptedAlgorithms`, in any case, with `Keyword value` or `Keyword=value`
-- Files: `sshd_config`, `ssh_config` (and templates such as `sshd_config.j2` or `.example`), `*.conf` in `sshd_config.d/` and `ssh_config.d/`, and `.ssh/config`
-- A plain list, or one starting with `^`, is in order of preference: its first entry decides. `+` appends to the OpenSSH version's default list, so the finding is for what was added and the plan is blocked: the default stays preferred and is not in the repository. `-` removes from the default list (wildcards allowed): it is a finding only when it removes a post-quantum key exchange.
-- `sntrup761x25519-sha512` is reported as `not-approved` (NTRU Prime is not in IR 8547 Table 5); the target is `mlkem768x25519-sha256` first in `KexAlgorithms`, blocked until `--ssh-cmd` shows the server's OpenSSH offers it (`ssh -Q kex`). Signature lists are blocked: OpenSSH has no post-quantum signature algorithm yet.
-- Not read: `Ciphers`, `MACs`, `HostKey` paths (key material is never read), and the effective configuration when a directive is absent (the OpenSSH version's default applies).
+- `KexAlgorithms`, `Ciphers`, `MACs`, and the signature lists `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` (`PubkeyAcceptedKeyTypes`), `CASignatureAlgorithms` and `HostbasedAcceptedAlgorithms`, in any case, with `Keyword value` or `Keyword=value`
+- Files: `sshd_config`, `ssh_config` (and templates such as `sshd_config.j2` or `.example`), `*.conf` in `sshd_config.d/` and `ssh_config.d/`, and `.ssh/config`. `sshd_config*` is the server; the others are the client.
+- Names must be exact OpenSSH names (the tables in `rules.py`, from `ssh -Q kex|key|sig|cipher|mac`); anything else is reported as unrecognised.
+- One finding per directive, for its preferred algorithm: the first entry of a plain or `^` list. The finding lists every member (`members`) so `scan --algorithm curve25519-sha256` finds fallbacks too. A classical key exchange listed after a hybrid one is the recommended setup and is not a finding. A member that is disallowed, deprecated or not approved (for example `3des-cbc`, `hmac-sha1`, `ssh-dss`, `sntrup761x25519-sha512`) is a finding of its own, and so is every SHA-1 inside a name: `ssh-rsa` and `ssh-dss` (disallowed where that side signs, legacy use where it only verifies) and the `*-sha1` key exchanges (deprecated hash use).
+- `+` appends to the OpenSSH version's default list, which stays preferred and is not in the repository: the finding is the first appended entry that needs attention, and its plan is blocked. `-` removes from the default list (wildcards allowed): removing `mlkem768x25519-sha256` is a finding (put it back, keeping the other exclusions), removing only `sntrup761x25519-sha512` is a review note, and removing anything else is not reported.
+- Targets: `mlkem768x25519-sha256` first in `KexAlgorithms` (blocked until `--ssh-cmd` shows the server's OpenSSH offers it, `ssh -Q kex`), an AES cipher first in `Ciphers`, HMAC-SHA-2 first in `MACs`, and "remove this one algorithm" for a weak member. Signature lists are blocked: OpenSSH has no post-quantum signature algorithm yet.
+- Not resolved: `Host`/`Match` blocks and `Include` (each directive is read where it is written, not per host or user), first-value-wins when a directive appears twice, and the effective configuration when a directive is absent (the OpenSSH version's default applies). `ssh -Q kex` shows what that OpenSSH build supports, not what sshd is configured to offer or what a peer negotiates. `HostKey` paths are not read (key material is never read).
 
 ## Keys and certificates
 

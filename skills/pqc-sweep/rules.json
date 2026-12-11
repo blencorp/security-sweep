@@ -79,22 +79,34 @@
   },
   "priorities": [
     {
+      "classes": [
+        "disallowed"
+      ],
+      "usages": [],
+      "title": "Already disallowed",
+      "why": "NIST says these must not be used to apply protection now; each status says which document (SP 800-131A Rev. 3 rules are a draft and say so)."
+    },
+    {
+      "classes": [],
       "usages": [
         "protocol",
         "key-establishment",
         "undetermined"
       ],
-      "title": "Key establishment and TLS versions first",
+      "title": "Key establishment and TLS versions",
       "why": "Traffic recorded today can be decrypted once a quantum computer exists (\"store now, decrypt later\", openssh.org/pq.html). Reference dates: TLS 1.3 support by Jan 2, 2030 (IR 8547 Sec. 4.2) and PQC key establishment by Dec 31, 2030 (EO 14412 Sec. 4(b)(1)). Keys whose use is not known yet are here until you find out."
     },
     {
+      "classes": [],
       "usages": [
-        "signature"
+        "signature",
+        "signature-verification"
       ],
-      "title": "Signatures next",
+      "title": "Signatures",
       "why": "Classical signature keys must be retired before a quantum computer exists (openssh.org/pq.html). Reference date: PQC digital signatures by Dec 31, 2031 (EO 14412 Sec. 4(b)(1))."
     },
     {
+      "classes": [],
       "usages": [],
       "title": "Hashes, MACs and ciphers",
       "why": "Symmetric ciphers, hashes and MACs; each finding shows its NIST status."
@@ -169,7 +181,11 @@
         "signature"
       ],
       "status": "DSA signature generation is disallowed; verification allowed for legacy use (draft)",
-      "ref": "SP800-131Ar3-ipd Sec. 3"
+      "ref": "SP800-131Ar3-ipd Sec. 3",
+      "signature-verification": {
+        "class": "legacy-use",
+        "status": "Verifying DSA signatures is allowed for legacy use with previously approved parameters (draft)"
+      }
     },
     "ML-KEM": {
       "class": "post-quantum",
@@ -213,6 +229,10 @@
       "signature": {
         "class": "disallowed",
         "status": "SHA-1 is disallowed for digital signature generation; verification allowed for legacy use (draft)"
+      },
+      "signature-verification": {
+        "class": "legacy-use",
+        "status": "Verifying SHA-1 signatures is allowed for legacy use (draft)"
       }
     },
     "SHA-224": {
@@ -430,6 +450,22 @@
       ],
       "status": "Removes a post-quantum key exchange from OpenSSH's default list; what is negotiated then depends on the OpenSSH version and the peer",
       "ref": "OpenSSH post-quantum page"
+    },
+    "SSH-NTRU-KEX-REMOVED": {
+      "class": "review",
+      "usages": [
+        "key-establishment"
+      ],
+      "status": "Removes sntrup761x25519-sha512, a hybrid OpenSSH treats as post-quantum but NIST has not approved; what is negotiated then depends on the OpenSSH version and the peer",
+      "ref": "OpenSSH post-quantum page; IR8547 Table 5"
+    },
+    "UMAC": {
+      "class": "review",
+      "usages": [
+        "mac"
+      ],
+      "status": "UMAC is not in the NIST documents pqc-sweep cites, so no NIST status can be given; a person must judge it",
+      "ref": "not in IR 8547 or SP 800-131A Rev. 3"
     }
   },
   "migrations": {
@@ -437,25 +473,52 @@
       "target": "SHA-256 (or SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512)",
       "runtime_needs": [],
       "interop": "Any stored digest, cache key, ETag, signature input or value compared with another system changes. Existing stored values will not match.",
-      "note": "If the digest is only used for a non-security purpose (a cache key, a file name), say so in the plan; the user may choose to keep it."
+      "note": "If the digest is only used for a non-security purpose (a cache key, a file name), say so in the plan; the user may choose to keep it.",
+      "check": {
+        "algorithms": [
+          "SHA-256",
+          "SHA-384",
+          "SHA-512",
+          "SHA-3"
+        ],
+        "token": "(?i)^(?:sha-?(?:256|384|512)|sha512[-/]?256|sha3-?(?:256|384|512))$"
+      }
     },
     "mac": {
       "target": "HMAC-SHA-256 (or HMAC with SHA-384, SHA-512, SHA3-256, SHA3-384, SHA3-512)",
       "runtime_needs": [],
       "interop": "Every party that verifies the MAC (webhooks, signed URLs, cookies) must switch at the same time.",
-      "note": ""
+      "note": "",
+      "check": {
+        "algorithms": [
+          "HMAC-SHA-2",
+          "HMAC-SHA-3"
+        ],
+        "token": "(?i)^(?:hmac)?(?:sha-?(?:256|384|512)|sha3-?(?:256|384|512))$"
+      }
     },
     "encryption": {
       "target": "AES-256-GCM",
       "runtime_needs": [],
       "interop": "Data already encrypted must still be decrypted with the old cipher (legacy use) and re-encrypted; plan a read-old/write-new path.",
-      "note": "A new IV/nonce per encryption and authentication-tag handling are required for GCM."
+      "note": "A new IV/nonce per encryption and authentication-tag handling are required for GCM.",
+      "check": {
+        "algorithms": [
+          "AES"
+        ],
+        "token": "(?i)^(?:id-)?aes-?256-gcm$"
+      }
     },
     "protocol": {
       "target": "minimum TLS 1.3",
       "runtime_needs": [],
       "interop": "Clients or servers that cannot do TLS 1.3 will fail to connect.",
-      "note": "Hybrid ML-KEM key exchange (for example X25519MLKEM768) needs TLS 1.3 and a TLS library that offers it."
+      "note": "Hybrid ML-KEM key exchange (for example X25519MLKEM768) needs TLS 1.3 and a TLS library that offers it.",
+      "check": {
+        "algorithms": [
+          "TLS1.3"
+        ]
+      }
     },
     "key-establishment": {
       "target": "ML-KEM-768 (FIPS 203), alone or in a hybrid with the current scheme",
@@ -463,7 +526,13 @@
         "ml-kem"
       ],
       "interop": "Both parties must support ML-KEM. Changes the wire format and key sizes.",
-      "note": "IR 8547 recommends ML-KEM-768 as the default parameter set."
+      "note": "IR 8547 recommends ML-KEM-768 as the default parameter set.",
+      "check": {
+        "algorithms": [
+          "ML-KEM",
+          "HYBRID-KEM"
+        ]
+      }
     },
     "signature": {
       "target": "ML-DSA (FIPS 204) or SLH-DSA (FIPS 205), with the parameter set for the security category you need (IR 8547 Table 3)",
@@ -471,7 +540,13 @@
         "ml-dsa"
       ],
       "interop": "Every verifier must support the new algorithm; tokens, certificates and stored signatures made with the old key stay old. Usually needs a key rollover and a period accepting both.",
-      "note": "JWT/JOSE and X.509 support for ML-DSA depends on the libraries and on every relying party."
+      "note": "JWT/JOSE and X.509 support for ML-DSA depends on the libraries and on every relying party.",
+      "check": {
+        "algorithms": [
+          "ML-DSA",
+          "SLH-DSA"
+        ]
+      }
     },
     "undetermined": {
       "target": "decide after finding the key type",
@@ -491,7 +566,71 @@
         "ssh-mlkem"
       ],
       "interop": "Both ends need OpenSSH 9.9 or later (or another SSH implementation that offers mlkem768x25519-sha256); a peer without it falls back to the next algorithm in the list.",
-      "note": "OpenSSH 10.0 made mlkem768x25519-sha256 its default key agreement (OpenSSH 10.0 release notes)."
+      "note": "OpenSSH 10.0 made mlkem768x25519-sha256 its default key agreement (OpenSSH 10.0 release notes).",
+      "check": {
+        "algorithms": [
+          "HYBRID-KEM"
+        ],
+        "token": "(?i)^\\^?mlkem768x25519-sha256(?:,|$)"
+      }
+    },
+    "tls-key-establishment": {
+      "target": "a hybrid ML-KEM group such as X25519MLKEM768, listed first, keeping a classical group as fallback",
+      "runtime_needs": [
+        "tls-hybrid"
+      ],
+      "interop": "Clients without the hybrid group fall back to the next group in the list; the hybrid key share makes the TLS handshake larger.",
+      "note": "IR 8547 Sec. 4.2: TLS 1.3 is the near-term path to hybrid ML-KEM key exchange.",
+      "check": {
+        "algorithms": [
+          "HYBRID-KEM",
+          "ML-KEM"
+        ]
+      }
+    },
+    "ssh-kex-unremove": {
+      "target": "take mlkem768x25519-sha256 (and any pattern matching it) out of this '-' list, keeping every other exclusion; delete the line only if nothing else is excluded",
+      "runtime_needs": [
+        "ssh-mlkem"
+      ],
+      "interop": "Peers that offer mlkem768x25519-sha256 will negotiate it again (OpenSSH 10.0 and later prefer it).",
+      "note": "Replacing the line with a new list would drop the other exclusions and re-enable what they removed.",
+      "check": {
+        "algorithms": []
+      }
+    },
+    "ssh-remove-algorithm": {
+      "target": "remove this algorithm from the list, changing nothing else on the line",
+      "runtime_needs": [],
+      "interop": "Peers that can only use this algorithm will no longer connect; check which do first.",
+      "note": "",
+      "check": {
+        "algorithms": []
+      }
+    },
+    "ssh-cipher-first": {
+      "target": "list an AES cipher first (aes256-gcm@openssh.com, aes128-gcm@openssh.com or aes*-ctr), keeping the current ones after it",
+      "runtime_needs": [],
+      "interop": "Peers without AES fall back to the next cipher in the list.",
+      "note": "",
+      "check": {
+        "algorithms": [
+          "AES"
+        ],
+        "token": "(?i)^\\^?aes(?:128|192|256)-(?:ctr|gcm@openssh\\.com)(?:,|$)"
+      }
+    },
+    "ssh-mac-first": {
+      "target": "list an HMAC-SHA-2 MAC first (hmac-sha2-256-etm@openssh.com or hmac-sha2-512-etm@openssh.com), keeping the current ones after it",
+      "runtime_needs": [],
+      "interop": "Peers without HMAC-SHA-2 fall back to the next MAC in the list. AEAD ciphers (AES-GCM, ChaCha20-Poly1305) do not use the MAC list.",
+      "note": "",
+      "check": {
+        "algorithms": [
+          "HMAC-SHA-2"
+        ],
+        "token": "(?i)^\\^?hmac-sha2-(?:256|512)(?:-etm@openssh\\.com)?(?:,|$)"
+      }
     }
   },
   "packages": {

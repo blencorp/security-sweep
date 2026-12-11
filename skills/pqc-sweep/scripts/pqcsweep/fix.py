@@ -113,6 +113,16 @@ def check(repo, run_dir, scan, fid, tests=None):
     introduced = [attention[k] for k in (now - before) if k in attention
                   and not (attention[k]["class"] == "legacy-use" and attention[k]["algorithm"] == p["algorithm"])]
     added_inventory = [x for x in after if not rules.needs_attention(x["class"]) and (now - before)[x["key"]] > 0]
+    if rec["finding"].get("pattern") in ("ssh-member", "ssh-sha1"):
+        others_gone, introduced = _repreferred(rec, after, others_gone, introduced)
+    if rec["finding"].get("source") == "ssh-config":
+        # Reordering a list can turn the old preferred entry into a fallback
+        # that is a finding of its own: it was already there, so not new.
+        f0 = rec["finding"]
+        listed = {n.lower() for n in (f0.get("list") or [m["name"] for m in f0.get("members") or []])}
+        introduced = [x for x in introduced if not (x["pattern"] in ("ssh-member", "ssh-sha1") and _near(rec, x, repo)
+                                                    and (x.get("member") or "").lower() in listed)]
+    exclusions_ok = rec["finding"].get("pattern") != "ssh-kex-removed" or _exclusions_kept(repo, rec)
 
     if tests is None:
         tests = prior.get("tests") if prior.get("checked_snapshot") == snapshot.take(repo) else None
@@ -133,6 +143,8 @@ def check(repo, run_dir, scan, fid, tests=None):
         status = "too_broad"
     elif introduced:
         status = "introduced"
+    elif not exclusions_ok:
+        status = "exclusions_changed"
     elif p.get("target_algorithms") and not target_seen:
         status = "no_target"
     elif tests is None:
@@ -189,6 +201,65 @@ def _targets_at_site(repo, rec, after, gained):
                 continue
         out.append(x)
     return out
+
+
+_SSH_DIRECTIVES = ("ssh-kex", "ssh-sig", "ssh-cipher", "ssh-mac", "ssh-kex-added", "ssh-sig-added", "ssh-cipher-added",
+                   "ssh-mac-added")
+
+
+def _near(rec, x, repo):
+    f = rec["finding"]
+    try:
+        with open(os.path.join(repo, f["file"]), "rb") as fh:
+            grown = max(0, fh.read().count(b"\n") - (rec.get("line_counts") or {}).get(f["file"], 0))
+    except OSError:
+        grown = 0
+    return x["file"] == f["file"] and f["line"] - 3 <= x["line"] <= f["line"] + 3 + grown
+
+
+def _repreferred(rec, after, others_gone, introduced):
+    """Removing one member of an OpenSSH list can change which member is
+    preferred, which changes that directive's finding. That is part of the
+    planned change when the newly preferred algorithm was already in the list;
+    anything else still counts."""
+    f = rec["finding"]
+    listed = {n.lower() for n in f.get("list") or []} - {(f.get("member") or "").lower()}
+    now_dirs = [x for x in after if x["pattern"] in _SSH_DIRECTIVES and x["file"] == f["file"]
+                and (x.get("preferred") or "").lower() in listed]
+    pids = {x["pattern"] for x in now_dirs}
+    member = (f.get("member") or "").lower()
+
+    def same_member(k):
+        # The member's other finding (its own class, or its SHA-1) goes with it.
+        pid, rel, _, ev = k.split("|", 3)
+        ev = ev.lower()
+        return pid in ("ssh-member", "ssh-sha1") and rel == f["file"] and \
+            (ev.endswith(" ... " + member) or ev.endswith(" ... " + member + " (sha-1)"))
+    gone = [k for k in others_gone if not (k.split("|")[0] in pids and k.split("|")[1] == f["file"]) and not same_member(k)]
+    keep = [x for x in introduced if not (x["pattern"] in _SSH_DIRECTIVES and x in now_dirs)]
+    return gone, keep
+
+
+def _exclusions_kept(repo, rec):
+    """After taking mlkem* out of a KexAlgorithms '-' list, the other
+    exclusions must still be there, on a '-' line at the same place."""
+    from . import configs
+    f = rec["finding"]
+    kept = {n.lower() for n in f.get("kept_exclusions") or []}
+    if not kept:
+        return True
+    try:
+        with open(os.path.join(repo, f["file"]), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    for m in configs._SSH_LIST.finditer(text):
+        spec = m.group(2).strip('"')
+        x = {"file": f["file"], "line": text.count("\n", 0, m.start()) + 1}
+        if m.group(1).lower() == "kexalgorithms" and spec.startswith("-") and _near(rec, x, repo):
+            if {n.lower() for n in spec[1:].split(",") if n} == kept:
+                return True
+    return False
 
 
 def _unsafe_paths(repo, rels):

@@ -104,6 +104,7 @@ def cmd_check(args):
             "file_deleted": "a planned file was deleted: removing code is not a migration; revert",
             "unsafe_path": "a planned file is now a symlink or under one: revert; nothing was rescanned or printed",
             "key_material": "a planned file now holds key material or binary content: revert; nothing was rescanned or printed",
+            "exclusions_changed": "the '-' list lost or changed other exclusions besides mlkem*: revert and remove only mlkem*",
             "rescan_incomplete": "a planned file could not be fully rescanned, so removal is not proven: revert or fix the file",
         }[res["status"]]
         _print("%s: %s" % (res["id"], msg))

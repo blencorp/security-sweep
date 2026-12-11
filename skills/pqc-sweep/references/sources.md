@@ -91,6 +91,8 @@ Sec. 4.2: "agencies are required to support TLS version 1.3 no later than Januar
 
 > "OpenSSH will add support for post-quantum signature algorithms in the future."
 
+OpenSSH algorithm names (key exchanges, key types, signature algorithms, ciphers, MACs) come from `ssh -Q kex`, `ssh -Q key`, `ssh -Q sig`, `ssh -Q cipher` and `ssh -Q mac` (OpenSSH 10.3p1), plus `ssh-dss`, `arcfour*` and `blowfish-cbc`, which current OpenSSH has removed but old configs still name. Which of them use SHA-1 is read from the name (`-sha1`, and `ssh-rsa`/`ssh-dss`, whose signatures use SHA-1). TLS group names come from `openssl list -all-tls-groups` (OpenSSL 4.1). SHA-1 and DSA signature *verification* is legacy use (SP 800-131A Rev. 3 draft, Sec. 3 and 11, quoted below); UMAC is in none of the cited documents, so it is classed `review`.
+
 What pqc-sweep takes from these: the SSH key-exchange target (`mlkem768x25519-sha256`, and that both ends need OpenSSH 9.9 or later), the reason SSH signature lists are blocked, and the reason given for the plan's order. `sntrup761x25519-sha512` is classed `not-approved` on IR 8547 alone (ML-KEM is the only approved post-quantum key-establishment scheme, Sec. 4.1.2 and Table 5); OpenSSH's own view that it resists quantum attacks is not a NIST status. Which key exchanges a server's OpenSSH offers comes from running `ssh -Q kex`, never from a version table.
 
 ## Plan order

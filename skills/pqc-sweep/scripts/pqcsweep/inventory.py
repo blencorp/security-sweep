@@ -229,8 +229,8 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
                 findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
         if is_ssh:
             scanned["config"] += 0 if (is_conf or is_caddy) else 1
-            for pid, line, algo, usage, ev, tok in configs.scan_ssh(text):
-                findings.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok))
+            for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
+                findings.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok, **extra))
         if "-----BEGIN " in text or ext == ".pub" or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             items = keys.scan_text(text)
             if items:
@@ -307,8 +307,8 @@ def rescan_files(repo, rels, with_warnings=False):
             for pid, line, algo, usage, ev, tok in configs.scan_caddy(text):
                 out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
         if configs.is_ssh_config(rel):
-            for pid, line, algo, usage, ev, tok in configs.scan_ssh(text):
-                out.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok))
+            for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
+                out.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok, **extra))
         low = rel.lower()
         if "-----BEGIN " in text or low.endswith(".pub") or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             out.extend(_key_findings(rel, keys.scan_text(text)))
@@ -333,7 +333,8 @@ def _canonical(term):
     if up == "HMAC":  # every HMAC rule, so a new one can never be missed
         out |= {a for a in rules.load()["algorithms"] if a.startswith("HMAC-")}
     out |= {a for a in rules.load()["algorithms"] if a.upper() == up}
-    for fn in (rules.hash_algo, rules.cipher_algo, rules.group_algo, rules.ssh_kex_algo, rules.ssh_sig_algo):
+    for fn in (rules.hash_algo, rules.cipher_algo, rules.group_algo, rules.ssh_kex_algo, rules.ssh_sig_algo,
+               rules.ssh_cipher_algo, rules.ssh_mac_algo):
         a = fn(term)
         if a:
             out.add(a)
