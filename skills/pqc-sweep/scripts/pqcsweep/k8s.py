@@ -9,7 +9,7 @@ import re
 
 from . import configs, rules
 
-_DOC_SPLIT = re.compile(r"^---[ \t]*$", re.M)
+_DOC_SPLIT = re.compile(r"^---(?:[ \t]+#.*|[ \t]*)$", re.M)
 _TOP = r"^%s[ \t]*:[ \t]*['\"]?([^'\"\s#]+)"
 
 # Traefik takes Go's crypto/tls curve names.
@@ -137,11 +137,17 @@ def scan(text):
             hits += _versions("envoy-gw-tls-version", doc, off, text, "minVersion", "maxVersion")
             hits += _curves("envoy-gw-curves", doc, off, text, "ecdhCurves")
         elif kind == "Gateway" and "istio.io" in api and "gateway.networking.k8s.io" not in api:
-            got = _versions("envoy-istio-tls-version", doc, off, text, "minProtocolVersion", "maxProtocolVersion")
-            hits += got
-            if not got and re.search(r"^[ \t]*(?:-[ \t]*)?tls\s*:", doc, re.M) and \
-                    re.search(r"^[ \t]*(?:-[ \t]*)?mode\s*:\s*(SIMPLE|MUTUAL)\b", doc, re.M):
-                uncovered.append((line, "Istio Gateway: TLS versions are not set on its servers (minProtocolVersion)"))
+            # Each server of the Gateway has its own tls block: read them one by one,
+            # so a weak server is not hidden by another one that sets TLS 1.3.
+            starts = [m.start() for m in re.finditer(r"^[ \t]*(?:-[ \t]*)?tls[ \t]*:", doc, re.M)]
+            for i, st in enumerate(starts):
+                seg = doc[st:starts[i + 1] if i + 1 < len(starts) else len(doc)]
+                got = _versions("envoy-istio-tls-version", seg, off + st, text, "minProtocolVersion", "maxProtocolVersion")
+                hits += got
+                if not got and re.search(r"^[ \t]*(?:-[ \t]*)?(?:tls[ \t]*:[ \t]*\{[^}\n]*)?\bmode[ \t]*:[ \t]*['\"]?(SIMPLE|MUTUAL)\b",
+                                         seg, re.M):
+                    uncovered.append((configs._line(text, off + st),
+                                      "Istio Gateway: TLS versions are not set on its servers (minProtocolVersion)"))
         elif kind in ("Ingress", "Gateway") and configs.is_k8s_tls_manifest(doc) and not _ALB_POLICY.search(doc):
             uncovered.append((line, "Kubernetes %s: %s" % (kind, _NOT_HERE)))
     return hits, uncovered

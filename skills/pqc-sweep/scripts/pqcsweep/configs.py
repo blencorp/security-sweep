@@ -463,7 +463,10 @@ def _tf_tls_rank(value):
     """'TLS1_2', 'TLS_1_2', '1.2', 'TLSv1.2', 'TLSv1.2_2021' -> rank or None."""
     v = re.sub(r"_\d{4}$", "", value.strip())
     m = re.match(r"(?i)^(?:tls)?[_v]?\s*1[._]([0-3])$", v)
-    return rules.tls_version("TLSv1.%s" % m.group(1)) if m else None
+    if m:
+        return rules.tls_version("TLSv1.%s" % m.group(1))
+    # CloudFront's older names: 'SSLv3', 'TLSv1' and 'TLSv1_2016' (TLS 1.0).
+    return rules.tls_version(v) if re.match(r"(?i)^(?:SSLv3|TLSv1)$", v) else None
 
 
 # Exact key spec names: AWS KMS key specs, Google Cloud KMS algorithms, Azure

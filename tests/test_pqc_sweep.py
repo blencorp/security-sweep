@@ -2336,6 +2336,28 @@ class ReadEverythingTest(unittest.TestCase):
         _, scan = self._scan({"gw.yaml": gw % ""})
         self.assertIn("minProtocolVersion", self._reasons(scan))
 
+    def test_istio_gateway_reads_every_server(self):
+        gw = ("apiVersion: networking.istio.io/v1\nkind: Gateway\nspec:\n  servers:\n"
+              "  - port: {number: 443}\n    tls:\n      mode: SIMPLE\n      minProtocolVersion: TLSV1_3\n"
+              "  - port: {number: 8443}\n    tls:\n      mode: SIMPLE\n      minProtocolVersion: TLSV1_0\n"
+              "  - port: {number: 9443}\n    tls:\n      mode: MUTUAL\n")
+        _, scan = self._scan({"gw.yaml": gw})
+        self.assertEqual(sorted(self._got(scan)), [("envoy-istio-tls-version", "TLS1.3"), ("envoy-istio-tls-version", "TLS<1.3")])
+        self.assertIn("minProtocolVersion", self._reasons(scan))
+
+    def test_yaml_document_marker_with_comment(self):
+        from pqcsweep import k8s
+        self.assertEqual(len(k8s.documents("a: 1\n--- # Source: chart/x.yaml\nkind: B\n")), 2)
+
+    def test_cloudfront_and_path_requirement_names(self):
+        from pqcsweep import pylocks
+        for v in ("TLSv1", "TLSv1_2016", "SSLv3"):
+            hits, _ = configs.scan_terraform('minimum_protocol_version = "%s"\n' % v)
+            self.assertEqual([(h[0], h[2]) for h in hits], [("tf-tls-min", "TLS<1.3")], v)
+        entries, _, unpinned = pylocks.parse_requirements("vendor/pkg-1.0.whl\nrequests==2.0\n")
+        self.assertEqual([e["name"] for e in entries], ["requests"])
+        self.assertEqual(unpinned, 1)
+
     def test_crlf_yaml_documents(self):
         _, scan = self._scan({"opt.yaml": "a: b\r\n---\r\napiVersion: traefik.io/v1alpha1\r\nkind: TLSOption\r\n"
                                           "spec:\r\n  minVersion: VersionTLS13\r\n"})

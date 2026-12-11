@@ -89,7 +89,7 @@ def parse_requirements(text):
         line = re.split(r"\s--hash[=\s]", line)[0]
         line = line.split(";", 1)[0].strip()
         m = _REQ_NAME.match(line)
-        if not m or "/" in m.group(1) or re.match(r"^[a-z+]+://", line):
+        if not m or re.match(r"^[^\s@;]*/", line) or re.match(r"^[a-z+]+://", line):
             unpinned += 1  # a path or bare URL: what it installs is unknown here
             continue
         spec = m.group(3).strip()
