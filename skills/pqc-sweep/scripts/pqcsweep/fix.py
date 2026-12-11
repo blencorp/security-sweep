@@ -197,7 +197,9 @@ def _targets_at_site(repo, rec, after, gained):
             continue
         if tok_re and not (x.get("token") and tok_re.search(x["token"])):
             # node-forge takes the AES key size from the key: 'AES-GCM'.
-            if not (x["pattern"] == "forge-cipher" and re.match(r"(?i)^aes-gcm$", x.get("token") or "")):
+            # These APIs take the AES size from the key, so the token is 'aes-gcm'.
+            if not (x["pattern"] in ("forge-cipher", "py-cipher", "py-aead", "pycryptodome-cipher")
+                    and re.match(r"(?i)^aes-gcm$", x.get("token") or "")):
                 continue
         out.append(x)
     return out

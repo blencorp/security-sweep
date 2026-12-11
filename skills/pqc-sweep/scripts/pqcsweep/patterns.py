@@ -1,4 +1,4 @@
-"""Source-code patterns for JavaScript/TypeScript and PHP.
+"""Source-code patterns for JavaScript/TypeScript, PHP and Python.
 
 Each pattern names the API it matches. A match records only the matched
 text (never the whole line, which may hold a secret). Comments are blanked
@@ -12,6 +12,7 @@ from . import rules
 
 JS_EXT = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx", ".vue", ".svelte")
 PHP_EXT = (".php", ".phtml", ".inc", ".module", ".install", ".theme", ".profile", ".engine")  # last five: Drupal
+PY_EXT = (".py", ".pyw")
 
 Q = r"""(['"`])"""
 
@@ -24,7 +25,50 @@ def lang_of(path):
         return "js"
     if p.endswith(PHP_EXT):
         return "php"
+    if p.endswith(PY_EXT):
+        return "py"
     return None
+
+
+def _strip_python(text):
+    """Python: blank '#' comments; strings ('', "", triple-quoted, with any
+    r/b/f/u prefix) are inert text. f-string {...} expressions are treated as
+    string text, so a call inside one is not seen."""
+    out, spans = [], []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "#":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            out.append(" " * (j - i))
+            i = j
+            continue
+        if c in ("'", '"'):
+            q = text[i:i + 3] if text[i:i + 3] in ("'''", '"""') else c
+            j = i + len(q)
+            pm = re.search(r"(?<![\w])([rRbBuUfF]{1,2})$", text[max(0, i - 3):i])
+            raw = bool(pm and "r" in pm.group(1).lower())
+            while j < n:
+                if text[j] == "\\" and not raw:
+                    j += 2
+                    continue
+                if text.startswith(q, j):
+                    break
+                if len(q) == 1 and text[j] == "\n":
+                    break
+                j += 1
+            if j >= n and len(q) == 3:
+                return text, False, []
+            end = min(j + len(q) - 1, n - 1) if j < n and text.startswith(q, j) else j
+            spans.append((i + len(q) - 1, end - len(q) + 1))
+            out.append(text[i:end + 1])
+            i = end + 1
+            continue
+        out.append(c)
+        i += 1
+    spans.sort()
+    return "".join(out), True, spans
 
 
 # ------------------------------------------------------------- comments
@@ -51,6 +95,12 @@ def _regex_allowed(out, ctrl_close):
 
 
 def strip_comments(text, lang):
+    if lang == "py":
+        return _strip_python(text)
+    return _strip_comments_c(text, lang)
+
+
+def _strip_comments_c(text, lang):
     """Lex just enough to blank comments, keeping newlines and string contents.
     -> (clean_text, ok, string_spans), where string_spans are (opening quote
     index, closing quote index) pairs of inert text: quoted strings and the
@@ -208,7 +258,7 @@ def _p(pid, langs, regex, kind, group=None, algo=None, usage=None, flags=0):
               "group": group, "algo": algo, "usage": usage})
 
 
-JS, PHP, BOTH = ("js",), ("php",), ("js", "php")
+JS, PHP, BOTH, PY = ("js",), ("php",), ("js", "php"), ("py",)
 
 # Node.js crypto
 _p("node-hash", JS, r"\b(?:createHash|crypto\.hash)\s*\(\s*" + Q + r"([\w./-]+)\1" + r"(?=\s*[,)])", "hash", 2)
@@ -266,7 +316,7 @@ _p("cryptojs", JS, r"\bCryptoJS\.(MD5|SHA1|SHA224|SHA256|SHA384|SHA512|SHA3|RIPE
 _p("cryptojs-ecb", JS, r"\bCryptoJS\.mode\.ECB\b", "fixed", algo="ECB", usage="encryption")
 
 # JOSE / JWT algorithm names (both languages)
-_p("jwt-alg", BOTH, Q + r"((?:RS|PS|ES)(?:256|384|512)|ES256K|EdDSA|HS(?:256|384|512))\1", "jwt", 2)
+_p("jwt-alg", BOTH + PY, Q + r"((?:RS|PS|ES)(?:256|384|512)|ES256K|EdDSA|HS(?:256|384|512))\1", "jwt", 2)
 
 # PHP
 # PHP function names are case-insensitive (MD5() is md5()).
@@ -306,6 +356,45 @@ _p("phpseclib", PHP, r"(?<![\w\\])(?:\\?phpseclib3?\\Crypt\\)?(RSA|EC|DSA)::(?:c
 _p("phpseclib-legacy", PHP, r"\bnew\s+\\?Crypt_(RSA|DSA)\b", "keytype", 1)
 _p("php-stream-tls", PHP, r"\bSTREAM_CRYPTO_METHOD_(TLSv1_[0-3]|SSLv23|SSLv[23]|TLS|ANY)_(?:CLIENT|SERVER)\b", "tlsmethod", 1)
 _p("php-curl-tls", PHP, r"\bCURL_SSLVERSION_(MAX_)?(TLSv1_[0-3]|TLSv1|SSLv[23])\b", "curltls", 2)
+
+# Python: hashlib, hmac, ssl, pyca/cryptography, PyCryptodome
+_PYQ = r"""(['"])"""
+_PY_NOT_LITERAL = r"(?!(?:[rRbBuU]{0,2})(['\"])[\w./-]+\1\s*[,)])"
+_p("py-hashlib", PY, r"\bhashlib\.(md5|sha1|sha224|sha256|sha384|sha512|sha512_224|sha512_256|sha3_224|sha3_256|sha3_384|"
+   r"sha3_512|shake_128|shake_256|blake2b|blake2s)\s*\(", "pyhash", 1)
+_p("py-hashlib-new", PY, r"\bhashlib\.new\s*\(\s*" + _PYQ + r"([\w./-]+)\1", "pyhash", 2)
+_p("py-hashlib-dynamic", PY, r"\bhashlib\.new\s*\(\s*" + _PY_NOT_LITERAL, "dynamic", usage="hash")
+_p("py-hmac", PY, r"\bhmac\.(?:new|digest)\s*\((?:[^;()]|\([^()]*\))*?(?:hashlib\.(\w+)|" + _PYQ + r"([\w-]+)\2)\s*\)",
+   "pymac", 1)
+_p("py-hashes", PY, r"\bhashes\.(MD5|SHA1|SHA224|SHA256|SHA384|SHA512|SHA512_224|SHA512_256|SHA3_224|SHA3_256|SHA3_384|"
+   r"SHA3_512|SHAKE128|SHAKE256|BLAKE2b|BLAKE2s|SM3)\s*\(", "pyhash", 1)
+_p("py-cipher", PY, r"\balgorithms\.(AES|AES128|AES256|TripleDES|ChaCha20|Blowfish|ARC4|CAST5|IDEA|SEED|SM4|Camellia)\s*\(",
+   "pycipher", 1)
+_p("py-aead", PY, r"\b(AESGCM|AESCCM|AESOCB3|AESSIV|AESGCMSIV|ChaCha20Poly1305)\s*\(", "pycipher", 1)
+_p("py-ecb", PY, r"\bmodes\.ECB\s*\(", "fixed", algo="ECB", usage="encryption")
+_p("pycryptodome-cipher", PY, r"\b(AES|DES3|DES|ARC4|ARC2|Blowfish|CAST|ChaCha20|ChaCha20_Poly1305|Salsa20)\.new\s*\(", "pycipher", 1)
+_p("pycryptodome-ecb", PY, r"\bAES\.MODE_ECB\b", "fixed", algo="ECB", usage="encryption")
+_p("pycryptodome-hash", PY, r"\b(MD5|MD4|SHA1|SHA224|SHA256|SHA384|SHA512|SHA3_224|SHA3_256|SHA3_384|SHA3_512|RIPEMD160|BLAKE2b|"
+   r"BLAKE2s)\.new\s*\(", "pyhash", 1)
+_p("py-rsa", PY, r"\brsa\.generate_private_key\s*\(", "fixed", algo="RSA", usage="undetermined")
+_p("py-ec", PY, r"\bec\.generate_private_key\s*\(\s*(?:curve\s*=\s*)?(?:ec\.)?(\w+)", "pycurve", 1)
+_p("py-ecdh", PY, r"\bec\.ECDH\s*\(", "fixed", algo="ECDH", usage="key-establishment")
+_p("py-ecdsa", PY, r"\bec\.ECDSA\s*\(", "fixed", algo="ECDSA", usage="signature")
+_p("py-dsa", PY, r"\bdsa\.generate_private_key\s*\(", "fixed", algo="DSA", usage="signature")
+_p("py-dh", PY, r"\bdh\.generate_parameters\s*\(", "fixed", algo="DH", usage="key-establishment")
+_p("py-ed", PY, r"\bEd(?:25519|448)PrivateKey\.generate\s*\(", "fixed", algo="EdDSA", usage="signature")
+_p("py-x", PY, r"\bX(?:25519|448)PrivateKey\.generate\s*\(", "fixed", algo="ECDH", usage="key-establishment")
+_p("py-oaep", PY, r"\bpadding\.OAEP\s*\(", "fixed", algo="RSA", usage="key-establishment")
+_p("py-pss", PY, r"\bpadding\.PSS\s*\(", "fixed", algo="RSA", usage="signature")
+_p("pycryptodome-rsa", PY, r"\bRSA\.generate\s*\(", "fixed", algo="RSA", usage="undetermined")
+_p("pycryptodome-oaep", PY, r"\bPKCS1_OAEP\.new\s*\(", "fixed", algo="RSA", usage="key-establishment")
+_p("pycryptodome-rsasig", PY, r"\b(?:pss|pkcs1_15)\.new\s*\(", "fixed", algo="RSA", usage="signature")
+_p("pycryptodome-ecc", PY, r"\bECC\.generate\s*\(\s*curve\s*=\s*" + _PYQ + r"([\w-]+)\1", "pycurve", 2)
+_p("pycryptodome-dsa", PY, r"\bDSA\.generate\s*\(", "fixed", algo="DSA", usage="signature")
+_p("py-tls-protocol", PY, r"\bssl\.PROTOCOL_(TLSv1_[12]|TLSv1|SSLv23|SSLv3|SSLv2|TLS)\b(?!_)", "tlsmethod", 1)
+_p("py-tls-min", PY, r"\.minimum_version\s*=\s*ssl\.TLSVersion\.(TLSv1_[123]|TLSv1|SSLv3|MINIMUM_SUPPORTED)\b", "pytlsmin", 1)
+_p("py-tls-max", PY, r"\.maximum_version\s*=\s*ssl\.TLSVersion\.(TLSv1_[12]|TLSv1|SSLv3)\b", "tlsmax", 1)
+_p("py-tls-groups", PY, r"\.set_ecdh_curve\s*\(\s*" + _PYQ + r"([\w:.-]+)\1", "groups", 2)
 
 
 # Names that are only cryptography in context: a JOSE alg string needs an
@@ -357,6 +446,14 @@ def tls_enabled(kind, m, group):
     else:
         keep = [v for v, k in ranks.items() if rank is not None and k >= rank]
     return " ".join(keep)
+
+
+def g_rank_ok(v, name):
+    """For a Python minimum_version: is version v still allowed?"""
+    if name == "MINIMUM_SUPPORTED":
+        return True
+    lo = rules.tls_version(name.replace("_", "."))
+    return lo is not None and rules.tls_version(v) >= lo
 
 
 def _rule(kind, m, p):
@@ -436,6 +533,36 @@ def _rule(kind, m, p):
         elif n.startswith("RIJNDAEL"):
             a = "unrecognized:" + g
         return a, "encryption"
+    if kind == "pyhash":
+        n = g.lower().replace("_", "-")
+        n = {"shake-128": "shake128", "shake-256": "shake256", "sha512-224": "sha512-224", "sm3": "sm3"}.get(n, n)
+        a = rules.hash_algo(n)
+        return (a, "hash") if a else ("unrecognized:" + g, "hash")
+    if kind == "pymac":
+        name = m.group(1) or m.group(3)
+        a = rules.mac_algo(name.replace("_", "-"))
+        return (a, "mac") if a else ("unrecognized:" + name, "mac")
+    if kind == "pycipher":
+        n = g.lower()
+        a = {"aes": "AES", "aes128": "AES", "aes256": "AES", "aesgcm": "AES", "aesccm": "AES", "aesocb3": "AES",
+             "aessiv": "AES", "aesgcmsiv": "AES", "tripledes": "TDEA", "des3": "TDEA", "des": "DES", "arc4": "RC4",
+             "blowfish": "BLOWFISH", "chacha20": "CHACHA20", "chacha20poly1305": "CHACHA20",
+             "chacha20_poly1305": "CHACHA20"}.get(n)
+        return (a or "unrecognized:" + g), "encryption"
+    if kind == "pycurve":
+        n = g.lower().replace("_", "")
+        if n in ("x25519", "curve25519"):
+            return "ECDH", "key-establishment"
+        if n in ("ed25519", "ed448"):
+            return "EdDSA", "signature"
+        if re.match(r"^(secp\d+[rk]1|p-?\d+|prime256v1|nistp\d+|brainpoolp\d+r1)$", n.replace("-", "")) or \
+                re.match(r"^(secp\d+[rk]1|p-?\d+)$", n):
+            return "EC", "undetermined"
+        return "unrecognized:" + g, "undetermined"
+    if kind == "pytlsmin":
+        if g == "MINIMUM_SUPPORTED":
+            return "TLS<1.3", "protocol"
+        return rules.tls_rule(rules.tls_version(g.replace("_", "."))), "protocol"
     if kind == "dynamic":
         return "dynamic", p["usage"]
     return None, None
@@ -495,6 +622,18 @@ def scan_text(text, lang):
                 cm = re.search(r"\bnamedCurve\s*:\s*['\"`]([\w-]+)['\"`]", clean[m.end():m.end() + 300])
                 if cm:
                     tok = "ec:" + cm.group(1)
+            if p["kind"] == "pyhash" and tok:
+                tok = tok.replace("_", "-")
+            if p["kind"] == "pymac":
+                tok = (m.group(1) or m.group(3)).replace("_", "-")
+            if p["kind"] == "pytlsmin":
+                tok = " ".join(v for v in _ALL_TLS if g_rank_ok(v, m.group(1)))
+            if p["kind"] == "pycipher":
+                # The key decides the AES size in these APIs; the mode is in
+                # the call or next to it.
+                near = clean[m.start():m.start() + 200]
+                if tok in ("AESGCM",) or (tok in ("AES", "AES128", "AES256") and re.search(r"modes\.GCM\b|MODE_GCM\b", near)):
+                    tok = "aes-gcm"
             if p["id"] == "sodium-aead-aes":
                 tok = "aes-256-gcm"   # the only cipher this Sodium API offers
             elif p["kind"] == "sodium":

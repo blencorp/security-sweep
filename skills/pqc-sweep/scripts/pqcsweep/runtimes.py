@@ -24,6 +24,23 @@ try{tls.createSecureContext({ecdhCurve:'X25519MLKEM768'});r.caps['tls-hybrid']=t
 console.log(JSON.stringify(r));
 """
 
+PY_PROBE = r"""
+import json, ssl, sys
+r = {"runtime": "python", "version": "%d.%d.%d" % sys.version_info[:3], "openssl": ssl.OPENSSL_VERSION, "caps": {}}
+try:
+    ssl.create_default_context().set_ecdh_curve("X25519MLKEM768")
+    r["caps"]["tls-hybrid"] = True
+except Exception:
+    r["caps"]["tls-hybrid"] = False
+for cap, mod in (("ml-kem", "mlkem"), ("ml-dsa", "mldsa")):
+    try:
+        __import__("cryptography.hazmat.primitives.asymmetric." + mod)
+        r["caps"][cap] = True
+    except Exception:
+        r["caps"][cap] = False
+print(json.dumps(r))
+"""
+
 PHP_PROBE = r"""
 $c=array_keys(get_defined_constants());$fs=get_defined_functions();$f=$fs['internal'];
 $pq=array_values(preg_grep('/ML_?KEM|ML_?DSA|SLH_?DSA/i',array_merge($c,$f)));
@@ -44,7 +61,7 @@ def _image(ref):
     """'node:22.11.0-alpine' -> ('node', '22.11.0'); 'php:8.3-fpm' -> ('php', '8.3')."""
     name, _, tag = ref.partition("@")[0].partition(":")
     base = name.rsplit("/", 1)[-1]
-    if base not in ("node", "php"):
+    if base not in ("node", "php", "python"):
         return None, None
     m = _VERSION.match(tag or "")
     return base, (m.group(1) if m else (tag or "latest"))
@@ -60,7 +77,7 @@ def _read(repo, rel):
 
 def declared(repo, files):
     """-> {"node": [{"source", "version", "pinned"}], "php": [...]}"""
-    out = {"node": [], "php": []}
+    out = {"node": [], "php": [], "python": []}
 
     def add(rt, src, v):
         m = _VERSION.match(v or "")
@@ -82,11 +99,21 @@ def declared(repo, files):
             add("node", rel, (_read(repo, rel) or "").strip().split()[0] if (_read(repo, rel) or "").strip() else "")
         elif base == ".php-version":
             add("php", rel, (_read(repo, rel) or "").strip())
+        elif base == ".python-version":
+            add("python", rel, (_read(repo, rel) or "").strip().split()[0] if (_read(repo, rel) or "").strip() else "")
+        elif base == "runtime.txt":
+            m = re.match(r"\s*python-(\S+)", _read(repo, rel) or "")
+            if m:
+                add("python", rel, m.group(1))
+        elif base == "pyproject.toml":
+            m = re.search(r'^\s*requires-python\s*=\s*["\']([^"\']+)["\']', _read(repo, rel) or "", re.M)
+            if m:
+                add("python", rel + " (requires-python)", m.group(1))
         elif base == ".tool-versions":
             for line in (_read(repo, rel) or "").splitlines():
                 parts = line.split()
-                if len(parts) >= 2 and parts[0] in ("nodejs", "node", "php"):
-                    add("node" if parts[0] != "php" else "php", rel, parts[1])
+                if len(parts) >= 2 and parts[0] in ("nodejs", "node", "php", "python"):
+                    add({"nodejs": "node", "node": "node"}.get(parts[0], parts[0]), rel, parts[1])
         elif base == "package.json":
             try:
                 data = json.loads(_read(repo, rel) or "{}")
@@ -168,7 +195,7 @@ def probe_ssh(cmd):
             "caps": {"ssh-mlkem": "mlkem768x25519-sha256" in names}}
 
 
-def probe(node_cmd=None, php_cmd=None, openssl_cmd=None, ssh_cmd=None):
+def probe(node_cmd=None, php_cmd=None, openssl_cmd=None, ssh_cmd=None, python_cmd=None):
     """-> {"node": result|None, "php": ..., "openssl": ...}. A result is None
     when the runtime is not available to probe."""
     fake = os.environ.get("PQC_SWEEP_PROBE")
@@ -177,7 +204,8 @@ def probe(node_cmd=None, php_cmd=None, openssl_cmd=None, ssh_cmd=None):
             return json.load(f)
     res = {}
     for key, cmd, flag, script, default in (("node", node_cmd, "-e", NODE_PROBE, "node"),
-                                            ("php", php_cmd, "-r", PHP_PROBE, "php")):
+                                            ("php", php_cmd, "-r", PHP_PROBE, "php"),
+                                            ("python", python_cmd, "-c", PY_PROBE, "python3")):
         if cmd:
             res[key] = _probe_json(shlex.split(cmd), flag, script, key, 600)
             res[key]["local"] = False

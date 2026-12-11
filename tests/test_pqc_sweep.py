@@ -200,14 +200,14 @@ class CoverageTest(unittest.TestCase):
     def test_unscanned_language_and_private_key_make_it_incomplete_and_reported(self):
         e = Env("decoy")
         self.addCleanup(e.close)
-        with open(os.path.join(e.repo, "tool.py"), "w") as f:
-            f.write("import hashlib\nhashlib.sha1(b'')\n")
+        with open(os.path.join(e.repo, "tool.go"), "w") as f:
+            f.write("package main\nimport \"crypto/sha1\"\n")
         # Generated at test time: no private key is committed to the repository.
         with open(os.path.join(e.repo, "deploy.key"), "w") as f:
             f.write("-----BEGIN EC PRIVATE KEY-----\nTm90IGEgcmVhbCBrZXk=\n-----END EC PRIVATE KEY-----\n")
         code, scan = e.json("scan", "--repo", e.repo)
         self.assertEqual(code, 2)
-        self.assertTrue(any("Python" in r for r in scan["incomplete"]))
+        self.assertTrue(any("Go" in r for r in scan["incomplete"]))
         pk = [f for f in scan["findings"] if f["source"] == "private-key"]
         self.assertEqual(len(pk), 1)
         self.assertEqual(pk[0]["algorithm"], "EC")
@@ -286,7 +286,7 @@ class PlanTest(unittest.TestCase):
 
     def test_nvmrc_with_v_prefix_is_pinned(self):
         decl = runtimes.declared(FIXTURES, [])
-        self.assertEqual(decl, {"node": [], "php": []})
+        self.assertEqual(decl, {"node": [], "php": [], "python": []})
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp)
         with open(os.path.join(tmp, ".nvmrc"), "w") as f:
@@ -1685,7 +1685,7 @@ class GuardTest(unittest.TestCase):
 
     def test_unsupported_language_warns_unless_strict(self):
         e = self._repo({"src/a.js": "x;\n"})
-        self._write(e, "tool.py", "x = 1\n")
+        self._write(e, "tool.go", "package main\n")
         code, cmp = self._guard(e)
         self.assertEqual((code, cmp["regressions"]), (0, []))
         self.assertTrue(cmp["warnings"])
@@ -1734,6 +1734,119 @@ class BlockedTableTest(unittest.TestCase):
         self.assertEqual({rows[ecdh][k] for k in ("owner", "mitigation", "recheck")}, {None})
         _, out = e.run("report", "--repo", e.repo)
         self.assertIn("| Owner | Interim mitigation | Recheck |", out)
+
+
+class PythonTest(unittest.TestCase):
+    def _hits(self, src):
+        return [(h[0], h[2], h[3]) for h in patterns.scan_text(src, "py")[0]]
+
+    def test_common_apis(self):
+        src = ("h = hashlib.md5(b'x')\nhashlib.new('sha1')\nhashlib.new(name)\nhmac.new(k, m, hashlib.sha1)\n"
+               "Cipher(algorithms.TripleDES(k), modes.CBC(iv))\nAESGCM(key)\nec.generate_private_key(ec.SECP256R1())\n"
+               "ec.ECDH()\nctx.minimum_version = ssl.TLSVersion.TLSv1_2\nssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+               "jwt.encode(p, k, algorithm='RS256')\nDES3.new(key, DES3.MODE_CBC)\nAES.new(key, AES.MODE_ECB)\n")
+        self.assertEqual(self._hits(src), [
+            ("py-hashlib", "MD5", "hash"), ("py-hashlib-new", "SHA-1", "hash"), ("py-hashlib-dynamic", "dynamic", "hash"),
+            ("py-hmac", "HMAC-SHA-1", "mac"), ("py-cipher", "TDEA", "encryption"), ("py-aead", "AES", "encryption"),
+            ("py-ec", "EC", "undetermined"), ("py-ecdh", "ECDH", "key-establishment"),
+            ("py-tls-min", "TLS<1.3", "protocol"), ("jwt-alg", "RSA", "signature"),
+            ("pycryptodome-cipher", "TDEA", "encryption"), ("pycryptodome-cipher", "AES", "encryption"),
+            ("pycryptodome-ecb", "ECB", "encryption")])
+
+    def test_comments_and_strings_are_not_code(self):
+        src = "# hashlib.md5()\nmsg = 'use hashlib.sha1() here'\ndoc = \"\"\"\nhashlib.md5()\n\"\"\"\nx = 1\n"
+        self.assertEqual(self._hits(src), [])
+
+    def test_python_is_scanned_not_incomplete(self):
+        e = SshConfigTest._project(self, {"app/tokens.py": "import hashlib\nhashlib.sha1(b'x').hexdigest()\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual([(f["algorithm"], f["source"]) for f in scan["findings"]], [("SHA-1", "py")])
+        self.assertEqual(scan["coverage"]["scanned"]["py"], 1)
+        self.assertFalse(any("Python" in r for r in scan["incomplete"]))
+
+    def test_migration_loop(self):
+        e = SshConfigTest._project(self, {"app/tokens.py": "import hashlib\nd = hashlib.sha1(b'x').hexdigest()\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = scan["findings"][0]["id"]
+        e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration")
+        e.edit("app/tokens.py", "hashlib.sha1(", "hashlib.sha256(")
+        _, res = e.json("check", fid, "--repo", e.repo, "--tests", "pass")
+        self.assertEqual(res["status"], "migrated")
+
+    def test_aes_gcm_target_from_the_key(self):
+        e = SshConfigTest._project(self, {"app/c.py": "c = Cipher(algorithms.TripleDES(k), modes.CBC(iv))\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = _by(scan["findings"], "TDEA")[0]["id"]
+        e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration")
+        e.edit("app/c.py", "Cipher(algorithms.TripleDES(k), modes.CBC(iv))", "AESGCM(k)")
+        _, res = e.json("check", fid, "--repo", e.repo, "--tests", "pass")
+        self.assertEqual(res["status"], "migrated", res)
+
+    def test_declared_python_versions(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        for rel, text in ((".python-version", "3.12.7\n"), ("pyproject.toml", '[project]\nrequires-python = ">=3.10"\n'),
+                          ("Dockerfile", "FROM python:3.12.7-slim\n")):
+            with open(os.path.join(tmp, rel), "w") as f:
+                f.write(text)
+        decl = runtimes.declared(tmp, [".python-version", "pyproject.toml", "Dockerfile"])["python"]
+        self.assertEqual(sorted((d["version"], d["pinned"]) for d in decl),
+                         [("3.12.7", True), ("3.12.7", True), (">=3.10", False)])
+
+    def test_pqc_target_needs_a_probe_of_production_python(self):
+        e = SshConfigTest._project(self, {"app/k.py": "from cryptography.hazmat.primitives.asymmetric import ec\nec.ECDH()\n"})
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual(plans[0]["status"], "blocked")
+        self.assertIn("--python-cmd", plans[0]["why"])
+
+
+class OtherConfigTest(unittest.TestCase):
+    def _scan(self, files):
+        e = SshConfigTest._project(self, files)
+        _, scan = e.json("scan", "--repo", e.repo)
+        return e, scan
+
+    def _got(self, scan):
+        return sorted((f["pattern"], f["algorithm"]) for f in scan["findings"] + scan["inventory"])
+
+    def test_haproxy(self):
+        _, scan = self._scan({"haproxy/haproxy.cfg": "global\n  ssl-default-bind-options ssl-min-ver TLSv1.2 no-tls-tickets\n"
+                                                      "  ssl-default-bind-curves X25519MLKEM768:X25519\n"
+                                                      "frontend f\n  bind :443 ssl crt /c.pem ssl-min-ver TLSv1.3 curves P-256\n"})
+        self.assertEqual(self._got(scan), [("haproxy-curves", "ECDH"), ("haproxy-curves", "HYBRID-KEM"),
+                                           ("haproxy-tls", "TLS1.3"), ("haproxy-tls", "TLS<1.3")])
+
+    def test_envoy(self):
+        _, scan = self._scan({"envoy/envoy.yaml": "tls_params:\n  tls_minimum_protocol_version: TLSv1_2\n"
+                                                  "  ecdh_curves:\n  - X25519MLKEM768\n  - X25519\n"
+                                                  "other:\n  tls_minimum_protocol_version: TLS_AUTO\n"})
+        self.assertEqual(self._got(scan), [("envoy-curves", "HYBRID-KEM"), ("envoy-tls-min", "TLS<1.3")])
+
+    def test_ingress_nginx_configmap(self):
+        _, scan = self._scan({"k8s/ingress.yaml": "apiVersion: v1\nkind: ConfigMap\ndata:\n  ssl-protocols: \"TLSv1.2 TLSv1.3\"\n"
+                                                  "  ssl-ecdh-curve: \"X25519:prime256v1\"\n"})
+        self.assertEqual(self._got(scan), [("k8s-nginx-curves", "ECDH"), ("k8s-nginx-protocols", "TLS<1.3")])
+
+    def test_terraform_tls_kms_and_named_policies(self):
+        e, scan = self._scan({"infra/main.tf": 'resource "azurerm_storage_account" "a" {\n  min_tls_version = "TLS1_2"\n}\n'
+                                               'resource "aws_cloudfront_distribution" "d" {\n'
+                                               '  minimum_protocol_version = "TLSv1.2_2021"\n}\n'
+                                               'resource "aws_kms_key" "k" {\n  customer_master_key_spec = "RSA_2048"\n}\n'
+                                               'resource "aws_lb_listener" "l" {\n  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"\n}\n'})
+        self.assertEqual(self._got(scan), [("tf-kms-key", "RSA"), ("tf-tls-min", "TLS<1.3"), ("tf-tls-min", "TLS<1.3")])
+        self.assertEqual(scan["status"], "INCOMPLETE")
+        self.assertTrue(any("ELBSecurityPolicy" in r for r in scan["incomplete"]))
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        kms = [p for p in plans if p["algorithm"] == "RSA"][0]
+        self.assertEqual(kms["status"], "inventory only")
+        self.assertIn("KMS", kms["why"])
+
+    def test_ipsec_is_listed_and_never_read(self):
+        _, scan = self._scan({"etc/ipsec.secrets": ": PSK \"secret\"\n", "etc/swanctl/swanctl.conf": "connections {}\n"})
+        self.assertEqual(scan["findings"], [])
+        self.assertEqual(sum("IPsec configuration" in r for r in scan["incomplete"]), 2)
 
 
 class PlanPriorityTest(unittest.TestCase):

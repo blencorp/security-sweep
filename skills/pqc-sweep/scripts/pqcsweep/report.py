@@ -88,7 +88,7 @@ def scan_markdown(scan):
         out.append("")
     out += ["## Runtimes", ""]
     decl = scan["runtimes"]["declared"]
-    for rt in ("node", "php"):
+    for rt in ("node", "php", "python"):
         for d in decl.get(rt, []):
             out.append("- Declared %s %s in %s%s" % (rt, d["version"], d["source"], "" if d["pinned"] else " (not an exact version)"))
     for rt, pr in sorted((scan["runtimes"]["probes"] or {}).items()):

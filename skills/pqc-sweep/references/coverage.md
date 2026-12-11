@@ -16,6 +16,15 @@
 - phpseclib (`RSA::createKey`, `EC::load` and others; legacy `Crypt_RSA`), mcrypt constants
 - TLS: `STREAM_CRYPTO_METHOD_*` (including the generic `TLS`/`ANY` methods), `CURL_SSLVERSION_*`
 
+## Code: Python (`.py .pyw`)
+
+- `hashlib` (`md5()`, `sha1()`, ..., `new('name')`), `hmac.new`/`hmac.digest` with a `hashlib` or string digest
+- pyca/cryptography: `hashes.*`, `algorithms.*` and the AEAD classes (`AESGCM`, `ChaCha20Poly1305`, ...), `modes.ECB`, `rsa`/`ec`/`dsa`/`dh` key generation, `ec.ECDH`/`ec.ECDSA`, Ed25519/Ed448 and X25519/X448 keys, `padding.OAEP`/`padding.PSS`
+- PyCryptodome: `AES/DES3/DES/ARC4/Blowfish/ChaCha20/....new`, `AES.MODE_ECB`, `Crypto.Hash` `*.new`, `RSA/DSA.generate`, `ECC.generate(curve=...)`, `PKCS1_OAEP`, `pss`/`pkcs1_15`
+- `ssl`: `PROTOCOL_TLSv1*`/`SSLv23`/`TLS` (not the recommended `PROTOCOL_TLS_CLIENT`/`SERVER`), `minimum_version`/`maximum_version`, `set_ecdh_curve`
+- JOSE/JWT algorithm names, as for JavaScript and PHP
+- AES key size comes from the key in these APIs, so `AESGCM(key)` and `algorithms.AES` with `modes.GCM` count as the AES-GCM target. The runtime probe (`--python-cmd`) checks `ssl` hybrid groups and whether pyca/cryptography offers ML-KEM/ML-DSA modules. Python dependency lockfiles are not read.
+
 ## Configuration
 
 - nginx: `ssl_protocols`, `ssl_ecdh_curve`, `ssl_conf_command Groups|Curves`
@@ -23,6 +32,11 @@
 - Apache httpd: `SSLProtocol` (with `all`, `+` and `-` arithmetic), `SSLOpenSSLConfCmd Groups|Curves`
 - Caddy: `protocols`, `curves`
 - Files: `*.conf` (and `.conf.template`, `.conf.j2`, `.conf.tmpl`, `.vhost`), `Caddyfile`, and anything under `nginx/`, `apache2/`, `httpd/`, `conf.d/`, `sites-available/`, `sites-enabled/`
+- HAProxy (`haproxy.cfg`, `haproxy/*.cfg`): `ssl-min-ver`/`ssl-max-ver`/`force-*` on `bind`, `server` and `ssl-default-*-options`; `curves` and `ssl-default-*-curves`
+- Envoy (YAML/JSON with `tls_params`): `tls_minimum_protocol_version` (not `TLS_AUTO`, Envoy's own default) and `ecdh_curves`. Envoy uses BoringSSL, so the OpenSSL probe cannot confirm a hybrid group there.
+- ingress-nginx ConfigMap keys `ssl-protocols` and `ssl-ecdh-curve`
+- Terraform (`*.tf`): minimum TLS version attributes (`min_tls_version`, `minimum_tls_version`, `minimum_protocol_version`, ...) and KMS key specs (`customer_master_key_spec`, `key_spec`, Google `algorithm`, Azure `key_type`); KMS keys are inventory only. A named provider policy (`ssl_policy`, `security_policy`, `tls_policy`, `ssl_profile`) makes the result INCOMPLETE: its versions and groups are defined by the provider, not in the repository.
+- IPsec (`ipsec.conf`, `swanctl.conf`, `strongswan.conf`, `ipsec.secrets`, `ipsec.d/`, `swanctl/`) is listed as not scanned and never read.
 
 ## OpenSSH configuration
 
@@ -74,7 +88,7 @@ Directories named `node_modules` or `vendor`, and git-ignored files, are never s
 
 ## Not scanned (makes the result INCOMPLETE)
 
-- Other languages: Python, Go, Java, Kotlin, Ruby, C#, Rust, Swift, C/C++, Scala, Elixir, Dart, Objective-C, Perl, Lua, shell, PowerShell
+- Other languages: Go, Java, Kotlin, Ruby, C#, Rust, Swift, C/C++, Scala, Elixir, Dart, Objective-C, Perl, Lua, shell, PowerShell
 - An algorithm that is not one plain string literal (`createHash(alg)`, `` createHash(`${alg}`) ``, `hash('' . $x, …)`)
 - An algorithm or file format the tool does not recognise (`createHash('whirlpool')`, an unparseable PEM block, a CRL)
 - A public-key operation whose key type is set elsewhere (`openssl_sign`, `createSign('SHA256')`)

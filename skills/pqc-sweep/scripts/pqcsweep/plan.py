@@ -13,7 +13,7 @@ import shutil
 
 from . import inventory, rules, runtimes, snapshot, state
 
-KEY_SOURCES = ("private-key", "certificate", "public-key", "ssh-public-key", "pem")
+KEY_SOURCES = ("private-key", "certificate", "public-key", "ssh-public-key", "pem", "kms-config")
 
 # Patterns that are the same kind of call site, so a replacement may switch
 # between them (md5() -> hash('sha256', ...)). Key establishment and
@@ -23,6 +23,8 @@ SITE_GROUPS = [
     {"php-stream-tls", "php-curl-tls"}, {"php-cipher", "php-mcrypt", "sodium-aead-aes", "sodium-secretbox", "sodium-aead-chacha"},
     {"node-cipher", "forge-cipher", "cryptojs", "cryptojs-ecb"}, {"node-hash", "forge-md", "cryptojs"},
     {"node-hmac", "cryptojs"},
+    {"py-hashlib", "py-hashlib-new", "py-hashes", "pycryptodome-hash"}, {"py-hmac"},
+    {"py-cipher", "py-aead", "pycryptodome-cipher"}, {"py-tls-min", "py-tls-max", "py-tls-protocol"},
 ]
 BINARY_KEYISH = (".p12", ".pfx", ".jks", ".keystore", ".der", ".p7b", ".p7c", ".bks", ".key", ".pem", ".p8", ".pk8")
 
@@ -83,7 +85,7 @@ def _runtime_for(f):
         return "ssh"
     if f["pattern"] == "webcrypto":
         return "browser"
-    return {"js": "node", "php": "php"}.get(f["source"])
+    return {"js": "node", "php": "php", "py": "python"}.get(f["source"])
 
 
 def _readiness(rt, cap, decl, probes):
@@ -115,7 +117,10 @@ def plan_one(f, scan, usage=None):
          "usage": usage, "class": f["class"], "evidence": f["evidence"], "footprint": [f["file"]]}
     if f["source"] in KEY_SOURCES:
         p["status"] = "inventory only"
-        if f["source"] == "private-key":
+        if f["source"] == "kms-config":
+            p["why"] = ("A key in a cloud KMS. Its algorithm cannot be changed in place: create a new key with the target "
+                        "algorithm in the KMS, move its users over, then retire this one.")
+        elif f["source"] == "private-key":
             p["why"] = ("A private key is committed to the repository. pqc-sweep never reads, moves or rotates key "
                         "material: remove it from the repository and rotate it through your key management.")
         else:

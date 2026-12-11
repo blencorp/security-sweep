@@ -243,3 +243,161 @@ def scan_ssh(text, server=True):
                 out.append(("ssh-sha1", line, "SHA-1", u, "%s ... %s (SHA-1)" % (kw_raw, x["name"]), x["name"],
                             dict(listed, member=x["name"])))
     return out
+
+
+# ------------------------------------------------- other TLS configuration
+# HAProxy, Envoy, ingress-nginx (ConfigMap keys) and Terraform. Each reads only
+# a minimum TLS version and a key-exchange group list; a setting this does not
+# read is listed in coverage.md, and a named provider policy (whose versions
+# are not in the repository) makes the scan INCOMPLETE.
+
+def is_haproxy(path):
+    p = path.lower().replace("\\", "/")
+    return p.endswith("haproxy.cfg") or ("haproxy/" in p and p.endswith(".cfg"))
+
+
+_HAPROXY_LINE = re.compile(r"^[ \t]*(bind|server|default-server|ssl-default-bind-options|ssl-default-server-options|"
+                           r"ssl-default-bind-curves|ssl-default-server-curves)\b([^\n#]*)", re.M)
+
+
+def _tls_token(lo, hi=5):
+    return " ".join(v for v in ("TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3") if lo <= rules.tls_version(v) <= hi)
+
+
+def scan_haproxy(text):
+    out = []
+    for m in _HAPROXY_LINE.finditer(text):
+        kw, rest = m.group(1), m.group(2)
+        line = _line(text, m.start())
+        ev = (kw + rest).strip()[:80]
+        if kw.endswith("-curves"):
+            out.extend(_group_hits("haproxy-curves", text, m, rest.strip(), r"[:\s]+"))
+            continue
+        cm = re.search(r"\bcurves\s+(\S+)", rest)
+        if cm:
+            out.extend(_group_hits("haproxy-curves", text, m, cm.group(1), r":"))
+        lo = re.search(r"\bssl-min-ver\s+(\S+)", rest)
+        hi = re.search(r"\bssl-max-ver\s+(\S+)", rest)
+        force = re.search(r"\bforce-(sslv3|tlsv1[0-3])\b", rest)
+        if force:
+            v = {"sslv3": "SSLv3", "tlsv10": "TLSv1", "tlsv11": "TLSv1.1", "tlsv12": "TLSv1.2", "tlsv13": "TLSv1.3"}[force.group(1)]
+            r = rules.tls_version(v)
+            out.append(("haproxy-tls", line, rules.tls_rule(r), "protocol", ev, v))
+        elif lo:
+            r = rules.tls_version(lo.group(1))
+            h = rules.tls_version(hi.group(1)) if hi else 5
+            if r is None:
+                out.append(("haproxy-tls", line, "unrecognized:" + lo.group(1), "protocol", ev, lo.group(1)))
+            else:
+                out.append(("haproxy-tls", line, rules.tls_rule(r) if (h or 5) >= 5 else "TLS<1.3", "protocol", ev,
+                            _tls_token(r, h if h is not None else 5)))
+    return out
+
+
+_ENVOY_MIN = re.compile(r"^[ \t]*['\"]?tls_minimum_protocol_version['\"]?\s*:\s*['\"]?(TLSv1_[0-3]|TLS_AUTO)\b", re.M)
+_ENVOY_CURVES_INLINE = re.compile(r"^[ \t]*['\"]?ecdh_curves['\"]?\s*:\s*\[([^\]]*)\]", re.M)
+_ENVOY_CURVES_BLOCK = re.compile(r"^([ \t]*)ecdh_curves\s*:\s*\n((?:\1[ \t]*-[^\n]*\n?)+)", re.M)
+
+
+def is_envoy(text):
+    return "tls_minimum_protocol_version" in text or "ecdh_curves" in text
+
+
+def scan_envoy(text):
+    out = []
+    for m in _ENVOY_MIN.finditer(text):
+        if m.group(1) == "TLS_AUTO":
+            continue  # Envoy's own default: not in the repository
+        r = rules.tls_version(m.group(1).replace("_", "."))
+        out.append(("envoy-tls-min", _line(text, m.start()), rules.tls_rule(r), "protocol", m.group(0).strip()[:80],
+                    _tls_token(r)))
+    for m in _ENVOY_CURVES_INLINE.finditer(text):
+        spec = ",".join(x.strip().strip("'\"") for x in m.group(1).split(",") if x.strip())
+        out.extend(_group_hits("envoy-curves", text, m, spec, r","))
+    for m in _ENVOY_CURVES_BLOCK.finditer(text):
+        names = [re.sub(r"^\s*-\s*", "", x).strip().strip("'\"") for x in m.group(2).splitlines() if x.strip()]
+        out.extend(_group_hits("envoy-curves", text, m, ",".join(names), r","))
+    return out
+
+
+# ingress-nginx ConfigMap keys (the controller passes them to nginx's
+# ssl_protocols and ssl_ecdh_curve).
+_K8S_NGINX = re.compile(r"^[ \t]*['\"]?(ssl-protocols|ssl-ecdh-curve)['\"]?\s*:\s*['\"]?([^'\"\n#]+)['\"]?", re.M)
+
+
+def is_ingress_nginx(text):
+    return bool(re.search(r"^\s*kind\s*:\s*ConfigMap\b", text, re.M)) and bool(_K8S_NGINX.search(text))
+
+
+def scan_ingress_nginx(text):
+    out = []
+    for m in _K8S_NGINX.finditer(text):
+        line, ev, val = _line(text, m.start()), m.group(0).strip()[:80], m.group(2).strip()
+        if m.group(1) == "ssl-protocols":
+            ranks = [r for r in (rules.tls_version(v) for v in val.split()) if r is not None]
+            if ranks:
+                out.append(("k8s-nginx-protocols", line, rules.tls_rule(min(ranks)), "protocol", ev, val))
+        else:
+            out.extend(_group_hits("k8s-nginx-curves", text, m, val, r"[:\s]+"))
+    return out
+
+
+_TF_TLS = re.compile(r"^[ \t]*(min_tls_version|minimum_tls_version|tls_min_version|min_tls|minimum_protocol_version|"
+                     r"tls_minimum_version)\s*=\s*\"([^\"]+)\"", re.M)
+_TF_POLICY = re.compile(r"^[ \t]*(ssl_policy|security_policy|tls_policy|ssl_profile)\s*=\s*\"([^\"]+)\"", re.M)
+_TF_KMS = re.compile(r"^[ \t]*(customer_master_key_spec|key_spec|algorithm|key_type)\s*=\s*\"([^\"]+)\"", re.M)
+
+
+def _tf_tls_rank(value):
+    """'TLS1_2', 'TLS_1_2', '1.2', 'TLSv1.2', 'TLSv1.2_2021' -> rank or None."""
+    v = re.sub(r"_\d{4}$", "", value.strip())
+    m = re.match(r"(?i)^(?:tls)?[_v]?\s*1[._]([0-3])$", v)
+    return rules.tls_version("TLSv1.%s" % m.group(1)) if m else None
+
+
+def _kms_algo(name):
+    n = name.upper()
+    if n.startswith(("ML_DSA", "ML-DSA")):
+        return "ML-DSA", "signature"
+    if n.startswith(("ML_KEM", "ML-KEM")):
+        return "ML-KEM", "key-establishment"
+    if n.startswith("RSA_SIGN"):
+        return "RSA", "signature"
+    if n.startswith("RSA_DECRYPT"):
+        return "RSA", "key-establishment"
+    if n.startswith("EC_SIGN"):
+        return "ECDSA", "signature"
+    if re.match(r"^RSA(?:_\d+|-HSM)?$", n):
+        return "RSA", "undetermined"
+    if re.match(r"^(?:ECC_NIST_P\d+|ECC_SECG_P256K1|EC(?:-HSM)?)$", n):
+        return "EC", "undetermined"
+    return None, None
+
+
+def scan_terraform(text):
+    """-> (hits, unresolved) where unresolved lists named policies whose TLS
+    versions are defined by the provider, not in the repository."""
+    out, unresolved = [], []
+    for m in _TF_TLS.finditer(text):
+        r = _tf_tls_rank(m.group(2))
+        line, ev = _line(text, m.start()), m.group(0).strip()[:80]
+        if r is None:
+            out.append(("tf-tls-min", line, "unrecognized:" + m.group(2), "protocol", ev, m.group(2)))
+        else:
+            out.append(("tf-tls-min", line, rules.tls_rule(r), "protocol", ev, _tls_token(r)))
+    for m in _TF_POLICY.finditer(text):
+        unresolved.append((_line(text, m.start()), m.group(2)))
+    for m in _TF_KMS.finditer(text):
+        a, u = _kms_algo(m.group(2))
+        if a:
+            out.append(("tf-kms-key", _line(text, m.start()), a, u, m.group(0).strip()[:80], m.group(2)))
+    return out, unresolved
+
+
+IPSEC_NAMES = ("ipsec.conf", "swanctl.conf", "strongswan.conf", "ipsec.secrets")
+
+
+def is_ipsec(path):
+    p = path.lower().replace("\\", "/")
+    base = p.split("/")[-1]
+    return base in IPSEC_NAMES or "/ipsec.d/" in "/" + p or "/swanctl/" in "/" + p

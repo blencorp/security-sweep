@@ -40,7 +40,8 @@ def cmd_scan(args):
     repo = _repo(args)
     out = state.run_dir(repo, args.out)
     state.check_outside(repo, out)
-    result = inventory.run(repo, args.node_cmd, args.php_cmd, args.openssl_cmd, args.exclude, ssh_cmd=args.ssh_cmd)
+    result = inventory.run(repo, args.node_cmd, args.php_cmd, args.openssl_cmd, args.exclude, ssh_cmd=args.ssh_cmd,
+                           python_cmd=args.python_cmd)
     state.write_json(os.path.join(out, "scan.json"), result)
     shown = inventory.select(result, args.algorithm)
     md = report.scan_markdown(shown)

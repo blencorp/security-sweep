@@ -18,7 +18,7 @@ MAX_BYTES = 2 * 1024 * 1024
 SCHEMA = 1
 
 NOT_SCANNED = {
-    ".py": "Python", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".rb": "Ruby", ".cs": "C#",
+    ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".rb": "Ruby", ".cs": "C#",
     ".rs": "Rust", ".swift": "Swift", ".c": "C/C++", ".h": "C/C++", ".cc": "C/C++", ".cpp": "C/C++",
     ".hpp": "C/C++", ".scala": "Scala", ".ex": "Elixir", ".exs": "Elixir", ".dart": "Dart",
     ".m": "Objective-C", ".pl": "Perl", ".lua": "Lua", ".sh": "shell", ".bash": "shell", ".ps1": "PowerShell",
@@ -233,11 +233,28 @@ class DiskSource:
         return _read(os.path.join(self.repo, rel))
 
 
+def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
+    """HAProxy, Envoy, ingress-nginx and Terraform TLS settings, and KMS key specs."""
+    hits = []
+    if is_haproxy:
+        hits += configs.scan_haproxy(text)
+    if ext in (".yml", ".yaml", ".json"):
+        if configs.is_envoy(text):
+            hits += configs.scan_envoy(text)
+        if configs.is_ingress_nginx(text):
+            hits += configs.scan_ingress_nginx(text)
+    if is_tf:
+        tf, names = configs.scan_terraform(text)
+        hits += tf
+        unresolved.extend((rel, line, name) for line, name in names)
+    return hits
+
+
 def scan_files(source, files):
     """The per-file part of a scan, over any source of files (the working
     tree, or a git revision for `scan --base`)."""
-    findings, warnings, signing_items = [], [], []
-    scanned = {"js": 0, "php": 0, "config": 0, "keys": 0}
+    findings, warnings, signing_items, unresolved = [], [], [], []
+    scanned = {"js": 0, "php": 0, "py": 0, "config": 0, "keys": 0}
     not_scanned, skipped = {}, []
     for rel in files:
         low = rel.lower()
@@ -261,13 +278,20 @@ def scan_files(source, files):
         is_conf = configs.is_config(rel)
         is_caddy = os.path.basename(low) == "caddyfile"
         is_ssh = configs.is_ssh_config(rel)
+        if configs.is_ipsec(rel):
+            # Never read: ipsec.secrets holds keys, and IPsec proposals are not parsed.
+            skipped.append({"path": rel, "reason": "IPsec configuration, not scanned"})
+            continue
+        is_haproxy = configs.is_haproxy(rel)
+        is_tf = ext == ".tf"
         might_key = ext in (".pem", ".crt", ".cer", ".key", ".pub", ".cert", ".csr") or lang or is_conf or \
             os.path.basename(low) in ("authorized_keys", "authorized_keys2")
-        if not (lang or is_conf or is_caddy or is_ssh or might_key or ext in ("", ".txt", ".env", ".yml", ".yaml", ".json")):
+        if not (lang or is_conf or is_caddy or is_ssh or is_haproxy or is_tf or might_key or
+                ext in ("", ".txt", ".env", ".yml", ".yaml", ".json")):
             continue
         text, err = source.read(rel)
         if text is None:
-            if lang or is_conf or is_caddy or is_ssh or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
+            if lang or is_conf or is_caddy or is_ssh or is_haproxy or is_tf or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
                 skipped.append({"path": rel, "reason": "binary content, not scanned" if err == "binary" else err})
             continue
         signing_items.extend(signing.scan_text(rel, text, is_ssh and configs.is_ssh_server_config(rel)))
@@ -283,6 +307,8 @@ def scan_files(source, files):
             hits = configs.scan_caddy(text) if is_caddy else configs.scan_text(text)
             for pid, line, algo, usage, ev, tok in hits:
                 findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+        for pid, line, algo, usage, ev, tok in _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
+            findings.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok))
         if is_ssh:
             scanned["config"] += 0 if (is_conf or is_caddy) else 1
             for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
@@ -293,10 +319,13 @@ def scan_files(source, files):
                 scanned["keys"] += 1
                 findings.extend(_key_findings(rel, items))
 
+    for rel, line, name in unresolved:
+        skipped.append({"path": "%s:%d" % (rel, line),
+                        "reason": "named TLS policy \"%s\": its versions and groups are set by the provider, not here" % name})
     return findings, warnings, signing_items, scanned, not_scanned, skipped
 
 
-def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd=None):
+def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd=None, python_cmd=None):
     all_files = snapshot.project_files(repo)
     files = [f for f in all_files if not excluded(f, exclude)]
     n_excluded = len(all_files) - len(files)
@@ -305,7 +334,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
 
     deps, dep_problems = _dependencies(repo, files, exclude)
     decl = runtimes.declared(repo, files)
-    probes = runtimes.probe(node_cmd, php_cmd, openssl_cmd, ssh_cmd)
+    probes = runtimes.probe(node_cmd, php_cmd, openssl_cmd, ssh_cmd, python_cmd)
 
     dynamic = [f for f in findings if f["algorithm"] == "dynamic"]
     if dynamic:
@@ -375,6 +404,9 @@ def rescan_files(repo, rels, with_warnings=False):
         if configs.is_ssh_config(rel):
             for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
                 out.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok, **extra))
+        ext = os.path.splitext(rel.lower())[1]
+        for pid, line, algo, usage, ev, tok in _other_configs(rel, ext, text, configs.is_haproxy(rel), ext == ".tf", []):
+            out.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok))
         low = rel.lower()
         if "-----BEGIN " in text or low.endswith(".pub") or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             out.extend(_key_findings(rel, keys.scan_text(text)))
