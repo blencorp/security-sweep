@@ -26,8 +26,8 @@
 ## OpenSSH configuration
 
 - `KexAlgorithms`, and the signature lists `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms` (`PubkeyAcceptedKeyTypes`), `CASignatureAlgorithms` and `HostbasedAcceptedAlgorithms`, in any case, with `Keyword value` or `Keyword=value`
-- Files: `sshd_config`, `ssh_config`, files in `sshd_config.d/` and `ssh_config.d/`, and `.ssh/config`
-- A plain list, or one starting with `^`, is in order of preference: its first entry decides. `+` appends to the OpenSSH version's default list, so the finding is for what was added and the plan is blocked: the default stays preferred and is not in the repository. `-` removes from the default list: it is a finding only when it removes a post-quantum key exchange.
+- Files: `sshd_config`, `ssh_config` (and templates such as `sshd_config.j2` or `.example`), `*.conf` in `sshd_config.d/` and `ssh_config.d/`, and `.ssh/config`
+- A plain list, or one starting with `^`, is in order of preference: its first entry decides. `+` appends to the OpenSSH version's default list, so the finding is for what was added and the plan is blocked: the default stays preferred and is not in the repository. `-` removes from the default list (wildcards allowed): it is a finding only when it removes a post-quantum key exchange.
 - `sntrup761x25519-sha512` is reported as `not-approved` (NTRU Prime is not in IR 8547 Table 5); the target is `mlkem768x25519-sha256` first in `KexAlgorithms`, blocked until `--ssh-cmd` shows the server's OpenSSH offers it (`ssh -Q kex`). Signature lists are blocked: OpenSSH has no post-quantum signature algorithm yet.
 - Not read: `Ciphers`, `MACs`, `HostKey` paths (key material is never read), and the effective configuration when a directive is absent (the OpenSSH version's default applies).
 

@@ -1,6 +1,7 @@
 """TLS settings in web server configuration (nginx, Apache httpd, Caddy), and
 key exchange and signature algorithm lists in OpenSSH configuration."""
 
+import fnmatch
 import os
 import re
 
@@ -99,6 +100,11 @@ def scan_caddy(text):
 # ------------------------------------------------------------------ OpenSSH
 
 SSH_BASENAMES = ("sshd_config", "ssh_config")
+# sshd_config.example, sshd_config.j2 and the like; not sshd_config.md.
+SSH_SUFFIXES = ("conf", "bak", "orig", "example", "dist", "default", "j2", "tmpl", "template", "in")
+# Post-quantum key exchanges, for '-' lists that may use wildcards.
+_PQ_KEX = ("mlkem768x25519-sha256", "mlkem768nistp256-sha256", "mlkem1024nistp384-sha384",
+           "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com")
 
 
 def is_ssh_config(path):
@@ -107,9 +113,12 @@ def is_ssh_config(path):
     p = path.lower().replace("\\", "/")
     parts = p.split("/")
     base = parts[-1]
-    if base in SSH_BASENAMES or base.startswith(("sshd_config.", "ssh_config.")) and not base.endswith(".d"):
+    if base in SSH_BASENAMES:
         return True
-    if len(parts) > 1 and parts[-2] in ("sshd_config.d", "ssh_config.d"):
+    stem, dot, suffix = base.partition(".")
+    if stem in SSH_BASENAMES and dot and suffix in SSH_SUFFIXES:
+        return True
+    if len(parts) > 1 and parts[-2] in ("sshd_config.d", "ssh_config.d") and base.endswith(".conf"):
         return True
     return base == "config" and len(parts) > 1 and parts[-2] == ".ssh"
 
@@ -122,10 +131,6 @@ _SSH_LIST = re.compile(r"^[ \t]*(KexAlgorithms|HostKeyAlgorithms|PubkeyAcceptedA
 
 def _ssh_names(spec):
     return [x for x in spec.strip('"').split(",") if x]
-
-
-def _pq_kex(algo):
-    return algo in ("HYBRID-KEM", "ML-KEM", "SNTRUP761-HYBRID")
 
 
 def scan_ssh(text):
@@ -144,11 +149,17 @@ def scan_ssh(text):
         line = _line(text, m.start())
         ev = m.group(0).strip()[:80]
         kex = kw == "kexalgorithms"
-        mode = spec[0] if spec[:1] in "+-^" else ""
+        mode = spec[0] if spec and spec[0] in "+-^" else ""
         names = _ssh_names(spec[1:] if mode else spec)
         fn = rules.ssh_kex_algo if kex else rules.ssh_sig_algo
         pid = "ssh-kex" if kex else "ssh-sig"
         usage = "key-establishment" if kex else "signature"
+        if mode == "-":
+            # Removing a classical algorithm is never a finding, and '-' lists
+            # may hold wildcards: only a removed post-quantum exchange counts.
+            if kex and any(fnmatch.fnmatchcase(pq, n.lower()) for n in names for pq in _PQ_KEX):
+                out.append(("ssh-kex-removed", line, "SSH-PQ-KEX-REMOVED", usage, ev, ",".join(names)))
+            continue
         known, unknown = [], []
         for n in names:
             a = fn(n)
@@ -158,10 +169,6 @@ def scan_ssh(text):
                 known.append(a)
         for n in unknown:
             out.append((pid, line, "unrecognized:" + n, usage, ev, n))
-        if mode == "-":
-            if kex and any(_pq_kex(a) for a in known):
-                out.append(("ssh-kex-removed", line, "SSH-PQ-KEX-REMOVED", usage, ev, ",".join(names)))
-            continue
         if known:
             out.append((pid + ("-added" if mode == "+" else ""), line, known[0], usage, ev, ",".join(names)))
     return out

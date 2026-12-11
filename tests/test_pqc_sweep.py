@@ -1290,10 +1290,25 @@ class SshConfigTest(unittest.TestCase):
         self.assertEqual(self._found("KexAlgorithms -mlkem768x25519-sha256\n"),
                          [("ssh-kex-removed", "SSH-PQ-KEX-REMOVED")])
 
+    def test_removal_lists_with_wildcards(self):
+        self.assertEqual(self._found("HostKeyAlgorithms -ecdsa-sha2-*,ssh-rsa*\nKexAlgorithms -*sha1*\n"), [])
+        self.assertEqual(self._found("KexAlgorithms -mlkem*\n"), [("ssh-kex-removed", "SSH-PQ-KEX-REMOVED")])
+
+    def test_docs_named_like_ssh_config_are_not_config(self):
+        for rel in ("docs/sshd_config.md", "ssh_config.py", "etc/ssh/sshd_config.d/README"):
+            self.assertFalse(configs.is_ssh_config(rel), rel)
+        self.assertTrue(configs.is_ssh_config("deploy/sshd_config.j2"))
+
     def test_signature_lists(self):
         self.assertEqual(self._found("HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512\n"),
                          [("ssh-sig", "EdDSA")])
         self.assertEqual(self._found("PubkeyAcceptedKeyTypes ssh-dss\n"), [("ssh-sig", "DSA")])
+        self.assertEqual(self._found("PubkeyAcceptedAlgorithms webauthn-sk-ecdsa-sha2-nistp256@openssh.com\n"),
+                         [("ssh-sig", "ECDSA")])
+
+    def test_empty_quoted_list_does_not_crash(self):
+        self.assertEqual(self._found('KexAlgorithms ""\n'), [])
+        self.assertEqual(self._found('HostKeyAlgorithms ""\nKexAlgorithms -""\n'), [])
 
     def test_unknown_names_are_reported_not_dropped(self):
         self.assertIn(("ssh-kex", "unrecognized:gss-gex-sha1-"), self._found("KexAlgorithms gss-gex-sha1-,curve25519-sha256\n"))

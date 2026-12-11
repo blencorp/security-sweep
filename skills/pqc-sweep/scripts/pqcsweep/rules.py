@@ -238,7 +238,7 @@ def ssh_sig_algo(name):
     n = name.strip().lower().rstrip("*")
     if n.startswith(("ssh-ed25519", "sk-ssh-ed25519", "ssh-ed448")):
         return "EdDSA"
-    if n.startswith(("ecdsa-sha2-nistp", "sk-ecdsa-sha2-nistp")):
+    if n.startswith(("ecdsa-sha2-nistp", "sk-ecdsa-sha2-nistp", "webauthn-sk-ecdsa-sha2-nistp")):
         return "ECDSA"
     if n.startswith(("rsa-sha2-256", "rsa-sha2-512", "ssh-rsa")):
         return "RSA"
