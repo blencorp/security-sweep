@@ -59,10 +59,18 @@ def _groups(spec, sep):
 
 def _group_hits(pid, text, m, spec, sep):
     a, unknown = _groups(spec, sep)
-    ev = m.group(0).strip()[:80]
+    ev = m.group(0).strip()
     out = [(pid, _line(text, m.start()), "unrecognized:" + n, "key-establishment", ev, n) for n in unknown]
     if a:
-        out.append((pid, _line(text, m.start()), a, "key-establishment", ev, spec.strip()))
+        names = [x.strip("'\"") for x in re.split(sep, spec.strip().strip("'\"")) if x.strip("'\"")]
+        members = []
+        for i, n in enumerate(names):
+            g = rules.group_algo(n)
+            if g:
+                r = rules.algo(g)
+                members.append({"name": n, "algorithm": g, "class": r["class"] if r else "review", "position": i + 1})
+        extra = {"members": members, "preferred": members[0]["name"] if members else None}
+        out.append((pid, _line(text, m.start()), a, "key-establishment", ev, spec.strip(), extra))
     return out
 
 
@@ -74,7 +82,7 @@ def scan_text(text):
         ranks = [r for r in ranks if r is not None]
         if ranks:
             out.append(("nginx-ssl-protocols", _line(text, m.start()), rules.tls_rule(min(ranks)), "protocol",
-                        m.group(0).strip()[:80], " ".join(m.group(1).split())))
+                        m.group(0).strip(), " ".join(m.group(1).split())))
     for m in _NGINX_GROUPS.finditer(text):
         out.extend(_group_hits("nginx-groups", text, m, m.group(1), r"[:\s]+"))
     for m in _APACHE_PROTO.finditer(text):
@@ -83,7 +91,7 @@ def scan_text(text):
         ranks = [r for r in ranks if r is not None]
         if ranks:
             out.append(("apache-sslprotocol", _line(text, m.start()), rules.tls_rule(min(ranks)), "protocol",
-                        m.group(0).strip()[:80], " ".join(sorted(on))))
+                        m.group(0).strip(), " ".join(sorted(on))))
     for m in _APACHE_GROUPS.finditer(text):
         out.extend(_group_hits("apache-groups", text, m, m.group(1), r"[:\s]+"))
     return out
@@ -96,7 +104,7 @@ def scan_caddy(text):
         hi = rules.tls_version(m.group(2)) if m.group(2) else 5
         enabled = " ".join(v for v in ("TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3")
                            if r is not None and r <= rules.tls_version(v) <= hi)
-        out.append(("caddy-protocols", _line(text, m.start()), rules.tls_rule(r), "protocol", m.group(0).strip()[:80], enabled))
+        out.append(("caddy-protocols", _line(text, m.start()), rules.tls_rule(r), "protocol", m.group(0).strip(), enabled))
     for m in _CADDY_CURVES.finditer(text):
         out.extend(_group_hits("caddy-curves", text, m, m.group(1), r"\s+"))
     return out
@@ -199,15 +207,18 @@ def scan_ssh(text, server=True):
         if mode == "-":
             if kind != "kex":
                 continue
-            low = [n.lower() for n in names]
-            hits = lambda pool: [n for n in low if any(fnmatch.fnmatchcase(x, n) for x in pool)]  # noqa: E731
-            if hits(_MLKEM_KEX):
-                kept = [n for n in names if n.lower() not in hits(_MLKEM_KEX)]
-                out.append(("ssh-kex-removed", line, "SSH-PQ-KEX-REMOVED", usage, "%s %s" % (kw_raw, token), token,
-                            {"kept_exclusions": kept}))
-            elif hits(_NTRU_KEX):
-                out.append(("ssh-kex-removed-ntru", line, "SSH-NTRU-KEX-REMOVED", usage, "%s %s" % (kw_raw, token),
-                            token, {}))
+            hits = lambda pool: [n for n in names if any(fnmatch.fnmatchcase(x, n.lower()) for x in pool)]  # noqa: E731
+            # Evidence names only what each finding is about, so taking mlkem*
+            # out of the list leaves the sntrup761 note as it was.
+            ml, ntru = hits(_MLKEM_KEX), hits(_NTRU_KEX)
+            if ml:
+                kept = [n for n in names if n not in ml]
+                out.append(("ssh-kex-removed", line, "SSH-PQ-KEX-REMOVED", usage,
+                            "%s -... %s (removed)" % (kw_raw, ",".join(ml)), token, {"kept_exclusions": kept}))
+            ntru_only = [n for n in ntru if n not in ml]
+            if ntru_only:
+                out.append(("ssh-kex-removed-ntru", line, "SSH-NTRU-KEX-REMOVED", usage,
+                            "%s -... %s (removed)" % (kw_raw, ",".join(ntru_only)), token, {}))
             continue
         members, unknown = [], []
         for i, n in enumerate(names):
@@ -229,8 +240,9 @@ def scan_ssh(text, server=True):
         extra = {"members": members, "operator": mode or None, "preferred": pref["name"]}
         if role:
             extra["role"] = role
-        out.append((pid + ("-added" if mode == "+" else ""), line, pref["algorithm"], usage, ev, token, extra))
-        listed = {"list": names, "keyword": kw_raw}
+        dpid = pid + ("-added" if mode == "+" else "")
+        out.append((dpid, line, pref["algorithm"], usage, ev, token, extra))
+        listed = {"list": names, "keyword": kw_raw, "operator": mode or None, "directive": [dpid, pref["algorithm"], ev]}
         for x in members:
             if x is not pref and x["class"] in MEMBER_CLASSES:
                 out.append(("ssh-member", line, x["algorithm"], usage, "%s ... %s" % (kw_raw, x["name"]), x["name"],
@@ -269,7 +281,7 @@ def scan_haproxy(text):
     for m in _HAPROXY_LINE.finditer(text):
         kw, rest = m.group(1), m.group(2)
         line = _line(text, m.start())
-        ev = (kw + rest).strip()[:80]
+        ev = (kw + rest).strip()
         if kw.endswith("-curves"):
             out.extend(_group_hits("haproxy-curves", text, m, rest.strip(), r"[:\s]+"))
             continue
@@ -279,6 +291,18 @@ def scan_haproxy(text):
         lo = re.search(r"\bssl-min-ver\s+(\S+)", rest)
         hi = re.search(r"\bssl-max-ver\s+(\S+)", rest)
         force = re.search(r"\bforce-(sslv3|tlsv1[0-3])\b", rest)
+        off = re.findall(r"\bno-(sslv3|tlsv1[0-3])\b", rest)
+        names = {"sslv3": "SSLv3", "tlsv10": "TLSv1", "tlsv11": "TLSv1.1", "tlsv12": "TLSv1.2", "tlsv13": "TLSv1.3"}
+        if not lo and not force and (off or hi):
+            # Versions turned off one by one, or only a maximum: what is left.
+            h = rules.tls_version(hi.group(1)) if hi else 5
+            left = [v for v in ("TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3")
+                    if v not in {names[x] for x in off} and (h is None or rules.tls_version(v) <= h)]
+            if left:
+                r = min(rules.tls_version(v) for v in left)
+                out.append(("haproxy-tls", line, rules.tls_rule(r) if "TLSv1.3" in left else "TLS<1.3", "protocol",
+                            ev, " ".join(left)))
+            continue
         if force:
             v = {"sslv3": "SSLv3", "tlsv10": "TLSv1", "tlsv11": "TLSv1.1", "tlsv12": "TLSv1.2", "tlsv13": "TLSv1.3"}[force.group(1)]
             r = rules.tls_version(v)
@@ -294,23 +318,36 @@ def scan_haproxy(text):
     return out
 
 
-_ENVOY_MIN = re.compile(r"^[ \t]*['\"]?tls_minimum_protocol_version['\"]?\s*:\s*['\"]?(TLSv1_[0-3]|TLS_AUTO)\b", re.M)
-_ENVOY_CURVES_INLINE = re.compile(r"^[ \t]*['\"]?ecdh_curves['\"]?\s*:\s*\[([^\]]*)\]", re.M)
+_ENVOY_MIN = re.compile(r"['\"]?tls_minimum_protocol_version['\"]?\s*:\s*['\"]?(TLSv1_[0-3]|TLS_AUTO)\b")
+_ENVOY_MAX = re.compile(r"['\"]?tls_maximum_protocol_version['\"]?\s*:\s*['\"]?(TLSv1_[0-3]|TLS_AUTO)\b")
+_ENVOY_CURVES_INLINE = re.compile(r"['\"]?ecdh_curves['\"]?\s*:\s*\[([^\]]*)\]")
 _ENVOY_CURVES_BLOCK = re.compile(r"^([ \t]*)ecdh_curves\s*:\s*\n((?:\1[ \t]*-[^\n]*\n?)+)", re.M)
 
 
 def is_envoy(text):
-    return "tls_minimum_protocol_version" in text or "ecdh_curves" in text
+    return "_protocol_version" in text or "ecdh_curves" in text
 
 
 def scan_envoy(text):
     out = []
+    # A tls_params block sets min and max together; a max below TLS 1.3
+    # also counts on its own.
+    maxes = [(m.start(), m) for m in _ENVOY_MAX.finditer(text) if m.group(1) != "TLS_AUTO"]
+    used = set()
     for m in _ENVOY_MIN.finditer(text):
         if m.group(1) == "TLS_AUTO":
             continue  # Envoy's own default: not in the repository
         r = rules.tls_version(m.group(1).replace("_", "."))
-        out.append(("envoy-tls-min", _line(text, m.start()), rules.tls_rule(r), "protocol", m.group(0).strip()[:80],
-                    _tls_token(r)))
+        hi = next((mx for pos, mx in maxes if abs(pos - m.start()) < 300), None)
+        h = rules.tls_version(hi.group(1).replace("_", ".")) if hi else 5
+        if hi:
+            used.add(hi.start())
+        out.append(("envoy-tls-min", _line(text, m.start()), rules.tls_rule(r) if h >= 5 else "TLS<1.3", "protocol",
+                    m.group(0).strip(), _tls_token(r, h)))
+    for pos, m in maxes:
+        h = rules.tls_version(m.group(1).replace("_", "."))
+        if pos not in used and h < 5:
+            out.append(("envoy-tls-max", _line(text, pos), "TLS<1.3", "protocol", m.group(0).strip(), _tls_token(0, h)))
     for m in _ENVOY_CURVES_INLINE.finditer(text):
         spec = ",".join(x.strip().strip("'\"") for x in m.group(1).split(",") if x.strip())
         out.extend(_group_hits("envoy-curves", text, m, spec, r","))
@@ -325,6 +362,13 @@ def scan_envoy(text):
 _K8S_NGINX = re.compile(r"^[ \t]*['\"]?(ssl-protocols|ssl-ecdh-curve)['\"]?\s*:\s*['\"]?([^'\"\n#]+)['\"]?", re.M)
 
 
+def is_k8s_tls_manifest(text):
+    """An Ingress or Gateway that terminates TLS: its versions and groups
+    come from the controller's configuration, which may not be here."""
+    return bool(re.search(r"^\s*kind\s*:\s*(Ingress|Gateway)\b", text, re.M)) and \
+        bool(re.search(r"^\s*tls\s*:|^\s*protocol\s*:\s*HTTPS|^\s*mode\s*:\s*Terminate", text, re.M))
+
+
 def is_ingress_nginx(text):
     return bool(re.search(r"^\s*kind\s*:\s*ConfigMap\b", text, re.M)) and bool(_K8S_NGINX.search(text))
 
@@ -332,7 +376,7 @@ def is_ingress_nginx(text):
 def scan_ingress_nginx(text):
     out = []
     for m in _K8S_NGINX.finditer(text):
-        line, ev, val = _line(text, m.start()), m.group(0).strip()[:80], m.group(2).strip()
+        line, ev, val = _line(text, m.start()), m.group(0).strip(), m.group(2).strip()
         if m.group(1) == "ssl-protocols":
             ranks = [r for r in (rules.tls_version(v) for v in val.split()) if r is not None]
             if ranks:
@@ -355,22 +399,34 @@ def _tf_tls_rank(value):
     return rules.tls_version("TLSv1.%s" % m.group(1)) if m else None
 
 
+# Exact key spec names: AWS KMS key specs, Google Cloud KMS algorithms, Azure
+# Key Vault key types, and hashicorp/tls tls_private_key algorithms. A name
+# shaped like a public-key spec that is not listed is unrecognised, never
+# matched by prefix.
+_KMS_EXACT = {
+    "RSA_2048": ("RSA", "undetermined"), "RSA_3072": ("RSA", "undetermined"), "RSA_4096": ("RSA", "undetermined"),
+    "ECC_NIST_P256": ("EC", "undetermined"), "ECC_NIST_P384": ("EC", "undetermined"),
+    "ECC_NIST_P521": ("EC", "undetermined"), "ECC_SECG_P256K1": ("EC", "undetermined"),
+    "ML_DSA_44": ("ML-DSA", "signature"), "ML_DSA_65": ("ML-DSA", "signature"), "ML_DSA_87": ("ML-DSA", "signature"),
+    "EC_SIGN_P256_SHA256": ("ECDSA", "signature"), "EC_SIGN_P384_SHA384": ("ECDSA", "signature"),
+    "EC_SIGN_SECP256K1_SHA256": ("ECDSA", "signature"), "EC_SIGN_ED25519": ("EdDSA", "signature"),
+    "RSA": ("RSA", "undetermined"), "RSA-HSM": ("RSA", "undetermined"), "EC": ("EC", "undetermined"),
+    "EC-HSM": ("EC", "undetermined"), "ECDSA": ("ECDSA", "signature"), "ED25519": ("EdDSA", "signature"),
+}
+_KMS_RSA = re.compile(r"^RSA_(SIGN_(PSS|PKCS1)_(2048|3072|4096)_SHA(256|512)|SIGN_RAW_PKCS1_(2048|3072|4096)|"
+                      r"DECRYPT_OAEP_(2048|3072|4096)_SHA(1|256|512))$")
+_KMS_SHAPED = re.compile(r"^(RSA|ECC?|EC_SIGN|ML_?DSA|ML_?KEM|SLH_?DSA|PQ)[_-]")
+
+
 def _kms_algo(name):
     n = name.upper()
-    if n.startswith(("ML_DSA", "ML-DSA")):
-        return "ML-DSA", "signature"
-    if n.startswith(("ML_KEM", "ML-KEM")):
-        return "ML-KEM", "key-establishment"
-    if n.startswith("RSA_SIGN"):
-        return "RSA", "signature"
-    if n.startswith("RSA_DECRYPT"):
-        return "RSA", "key-establishment"
-    if n.startswith("EC_SIGN"):
-        return "ECDSA", "signature"
-    if re.match(r"^RSA(?:_\d+|-HSM)?$", n):
-        return "RSA", "undetermined"
-    if re.match(r"^(?:ECC_NIST_P\d+|ECC_SECG_P256K1|EC(?:-HSM)?)$", n):
-        return "EC", "undetermined"
+    if n in _KMS_EXACT:
+        return _KMS_EXACT[n]
+    m = _KMS_RSA.match(n)
+    if m:
+        return "RSA", ("signature" if m.group(1).startswith("SIGN") else "key-establishment")
+    if _KMS_SHAPED.match(n):
+        return "unrecognized:" + name, "undetermined"
     return None, None
 
 
@@ -380,7 +436,7 @@ def scan_terraform(text):
     out, unresolved = [], []
     for m in _TF_TLS.finditer(text):
         r = _tf_tls_rank(m.group(2))
-        line, ev = _line(text, m.start()), m.group(0).strip()[:80]
+        line, ev = _line(text, m.start()), m.group(0).strip()
         if r is None:
             out.append(("tf-tls-min", line, "unrecognized:" + m.group(2), "protocol", ev, m.group(2)))
         else:
@@ -390,7 +446,7 @@ def scan_terraform(text):
     for m in _TF_KMS.finditer(text):
         a, u = _kms_algo(m.group(2))
         if a:
-            out.append(("tf-kms-key", _line(text, m.start()), a, u, m.group(0).strip()[:80], m.group(2)))
+            out.append(("tf-kms-key", _line(text, m.start()), a, u, m.group(0).strip(), m.group(2)))
     return out, unresolved
 
 

@@ -9,6 +9,7 @@ INCOMPLETE when something could not be classified or was not scanned."""
 import datetime
 import fnmatch
 import os
+import re
 import time
 
 from . import __version__, configs, facets, keys, lockfiles, patterns, rules, runtimes, signing, snapshot
@@ -69,8 +70,11 @@ def classify(algo, usage=None):
 
 def _finding(rel, line, source, pid, algo, usage, evidence, token=None, **extra):
     cls, status, ref = classify(algo, usage)
+    # The key keeps the whole matched text, so two long lines that share
+    # their first 80 characters stay two findings; the evidence shown is cut.
+    evidence = re.sub(r"\s+", " ", evidence).strip()
     f = {"file": rel, "line": line, "source": source, "pattern": pid, "algorithm": algo, "usage": usage,
-         "class": cls, "status": status, "ref": ref, "evidence": evidence, "token": token,
+         "class": cls, "status": status, "ref": ref, "evidence": evidence[:80], "token": token,
          "key": "|".join((pid, rel, algo, evidence))}
     if cls in ("quantum-vulnerable",) or (cls == "review" and usage in ("signature", "key-establishment", "undetermined")
                                           and algo == "UNKNOWN-PUBLIC-KEY"):
@@ -160,6 +164,9 @@ def _key_findings(rel, items):
                 if it.get("not_after"):
                     desc.append("expires " + it["not_after"])
             label = {"certificate": "CERTIFICATE", "public-key": "PUBLIC KEY", "ssh-public-key": "SSH public key"}[k]
+            if k == "ssh-public-key" and re.match(r"ssh_host_\w+_key\.pub$", os.path.basename(rel)):
+                label = "SSH host key"
+                extra["role"] = "SSH host key"
             f = _finding(rel, it["line"], k, "pem-" + k, algo, usage, "%s (%s)" % (label, ", ".join(desc)),
                          key.get("curve") or key.get("type") or key["algo"], **extra)
             na = extra.get("not_after") or ""
@@ -233,6 +240,11 @@ class DiskSource:
         return _read(os.path.join(self.repo, rel))
 
 
+def _seven(hit):
+    """Config scanners return (pid, line, algo, usage, evidence, token[, extra])."""
+    return hit if len(hit) == 7 else tuple(hit) + ({},)
+
+
 def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
     """HAProxy, Envoy, ingress-nginx and Terraform TLS settings, and KMS key specs."""
     hits = []
@@ -243,6 +255,8 @@ def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
             hits += configs.scan_envoy(text)
         if configs.is_ingress_nginx(text):
             hits += configs.scan_ingress_nginx(text)
+        elif configs.is_k8s_tls_manifest(text):
+            unresolved.append((rel, 0, "Kubernetes Ingress/Gateway TLS: versions and groups are set in the controller"))
     if is_tf:
         tf, names = configs.scan_terraform(text)
         hits += tf
@@ -259,7 +273,8 @@ def scan_files(source, files):
     for rel in files:
         low = rel.lower()
         if source.islink(rel):
-            if patterns.lang_of(rel) or configs.is_config(rel) or configs.is_ssh_config(rel) or low.endswith((".pem", ".crt", ".cer", ".key", ".pub")):
+            if patterns.lang_of(rel) or configs.is_config(rel) or configs.is_ssh_config(rel) or configs.is_haproxy(rel) or \
+                    low.endswith((".pem", ".crt", ".cer", ".key", ".pub", ".tf")):
                 skipped.append({"path": rel, "reason": "symlink, not followed"})
             continue
         if not source.isfile(rel):
@@ -278,6 +293,11 @@ def scan_files(source, files):
         is_conf = configs.is_config(rel)
         is_caddy = os.path.basename(low) == "caddyfile"
         is_ssh = configs.is_ssh_config(rel)
+        base_low = os.path.basename(low)
+        if base_low in ("requirements.txt", "poetry.lock", "pipfile.lock", "uv.lock", "pdm.lock") or \
+                re.match(r"requirements[-_.][\w.-]*\.txt$", base_low):
+            skipped.append({"path": rel, "reason": "Python dependency lockfile, not read (libraries it pulls in are unknown)"})
+            continue
         if configs.is_ipsec(rel):
             # Never read: ipsec.secrets holds keys, and IPsec proposals are not parsed.
             skipped.append({"path": rel, "reason": "IPsec configuration, not scanned"})
@@ -305,10 +325,11 @@ def scan_files(source, files):
         if is_conf or is_caddy:
             scanned["config"] += 1
             hits = configs.scan_caddy(text) if is_caddy else configs.scan_text(text)
-            for pid, line, algo, usage, ev, tok in hits:
-                findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
-        for pid, line, algo, usage, ev, tok in _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
-            findings.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok))
+            for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
+                findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
+        for pid, line, algo, usage, ev, tok, extra in map(_seven, _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved)):
+            findings.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok,
+                                     **extra))
         if is_ssh:
             scanned["config"] += 0 if (is_conf or is_caddy) else 1
             for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
@@ -320,8 +341,11 @@ def scan_files(source, files):
                 findings.extend(_key_findings(rel, items))
 
     for rel, line, name in unresolved:
-        skipped.append({"path": "%s:%d" % (rel, line),
-                        "reason": "named TLS policy \"%s\": its versions and groups are set by the provider, not here" % name})
+        if name.startswith("Kubernetes"):
+            skipped.append({"path": rel, "reason": name + ", not read here"})
+        else:
+            skipped.append({"path": "%s:%d" % (rel, line),
+                            "reason": "named TLS policy \"%s\": its versions and groups are set by the provider, not here" % name})
     return findings, warnings, signing_items, scanned, not_scanned, skipped
 
 
@@ -367,7 +391,8 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
     return {
         "tool": "pqc-sweep", "version": __version__, "schema": SCHEMA, "repo": repo, "generated_at": _now(),
         "status": "INCOMPLETE" if incomplete else "COMPLETE", "incomplete": incomplete,
-        "coverage": {"scanned": scanned, "not_scanned": not_scanned, "skipped": skipped, "excluded": list(exclude)},
+        "coverage": {"scanned": scanned, "not_scanned": not_scanned, "skipped": skipped, "excluded": list(exclude),
+                     "lockfile_problems": dep_problems, "warnings": warnings},
         "findings": attention, "inventory": inventory, "dependencies": deps, "signing": signing_items,
         "runtimes": {"declared": decl, "probes": probes},
         "blind_spots": list(BLIND_SPOTS) + (["%d file(s) skipped at your request (--exclude %s)" % (n_excluded, " ".join(exclude))]
@@ -396,17 +421,19 @@ def rescan_files(repo, rels, with_warnings=False):
             for pid, line, algo, usage, ev, tok in hits:
                 out.append(_finding(rel, line, lang, pid, algo, usage, ev, tok))
         if configs.is_config(rel) and os.path.basename(rel.lower()) != "caddyfile":
-            for pid, line, algo, usage, ev, tok in configs.scan_text(text):
-                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+            for pid, line, algo, usage, ev, tok, extra in map(_seven, configs.scan_text(text)):
+                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
         if os.path.basename(rel.lower()) == "caddyfile":
-            for pid, line, algo, usage, ev, tok in configs.scan_caddy(text):
-                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+            for pid, line, algo, usage, ev, tok, extra in map(_seven, configs.scan_caddy(text)):
+                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
         if configs.is_ssh_config(rel):
             for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
                 out.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok, **extra))
         ext = os.path.splitext(rel.lower())[1]
-        for pid, line, algo, usage, ev, tok in _other_configs(rel, ext, text, configs.is_haproxy(rel), ext == ".tf", []):
-            out.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok))
+        for pid, line, algo, usage, ev, tok, extra in map(_seven, _other_configs(rel, ext, text, configs.is_haproxy(rel),
+                                                                                  ext == ".tf", [])):
+            out.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok,
+                                **extra))
         low = rel.lower()
         if "-----BEGIN " in text or low.endswith(".pub") or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             out.extend(_key_findings(rel, keys.scan_text(text)))

@@ -28,15 +28,16 @@
 ## Configuration
 
 - nginx: `ssl_protocols`, `ssl_ecdh_curve`, `ssl_conf_command Groups|Curves`
-- TLS group names must be exact (`openssl list -all-tls-groups`, plus aliases such as `prime256v1`); an unknown name is reported as unrecognised. The OpenSSL probe shows what the library supports, not what the server application negotiates.
+- TLS group names must be exact (`openssl list -all-tls-groups`, plus aliases such as `prime256v1`); an unknown name is reported as unrecognised. A group list is one finding for its preferred group and records every member (`members`). The OpenSSL probe shows what the library supports, not what the server application negotiates.
 - Apache httpd: `SSLProtocol` (with `all`, `+` and `-` arithmetic), `SSLOpenSSLConfCmd Groups|Curves`
 - Caddy: `protocols`, `curves`
 - Files: `*.conf` (and `.conf.template`, `.conf.j2`, `.conf.tmpl`, `.vhost`), `Caddyfile`, and anything under `nginx/`, `apache2/`, `httpd/`, `conf.d/`, `sites-available/`, `sites-enabled/`
-- HAProxy (`haproxy.cfg`, `haproxy/*.cfg`): `ssl-min-ver`/`ssl-max-ver`/`force-*` on `bind`, `server` and `ssl-default-*-options`; `curves` and `ssl-default-*-curves`
-- Envoy (YAML/JSON with `tls_params`): `tls_minimum_protocol_version` (not `TLS_AUTO`, Envoy's own default) and `ecdh_curves`. Envoy uses BoringSSL, so the OpenSSL probe cannot confirm a hybrid group there.
+- HAProxy (`haproxy.cfg`, `haproxy/*.cfg`): `ssl-min-ver`/`ssl-max-ver`/`force-*`/`no-sslv3`/`no-tlsv1x` on `bind`, `server` and `ssl-default-*-options`; `curves` and `ssl-default-*-curves`
+- Envoy (YAML or JSON): `tls_minimum_protocol_version` and `tls_maximum_protocol_version` (not `TLS_AUTO`, Envoy's own default) and `ecdh_curves`. Envoy uses BoringSSL, which pqc-sweep cannot probe, so a group change there stays blocked until you confirm your Envoy build offers the target.
 - ingress-nginx ConfigMap keys `ssl-protocols` and `ssl-ecdh-curve`
-- Terraform (`*.tf`): minimum TLS version attributes (`min_tls_version`, `minimum_tls_version`, `minimum_protocol_version`, ...) and KMS key specs (`customer_master_key_spec`, `key_spec`, Google `algorithm`, Azure `key_type`); KMS keys are inventory only. A named provider policy (`ssl_policy`, `security_policy`, `tls_policy`, `ssl_profile`) makes the result INCOMPLETE: its versions and groups are defined by the provider, not in the repository.
+- Terraform (`*.tf`): minimum TLS version attributes (`min_tls_version`, `minimum_tls_version`, `minimum_protocol_version`, ...) and key specs by exact name (AWS `customer_master_key_spec`/`key_spec`, Google KMS `algorithm`, Azure `key_type`, `tls_private_key` `algorithm`); an unlisted name shaped like a key spec (`ML_DSA_BOGUS`) is unrecognised. KMS keys are inventory only. A named provider policy (`ssl_policy`, `security_policy`, `tls_policy`, `ssl_profile`) makes the result INCOMPLETE: its versions and groups are defined by the provider, not in the repository.
 - IPsec (`ipsec.conf`, `swanctl.conf`, `strongswan.conf`, `ipsec.secrets`, `ipsec.d/`, `swanctl/`) is listed as not scanned and never read.
+- Kubernetes Ingress and Gateway manifests that terminate TLS are listed as not covered: their versions and groups are set in the controller. Python dependency lockfiles (`requirements*.txt`, `poetry.lock`, `Pipfile.lock`, `uv.lock`, `pdm.lock`) are listed as not read.
 
 ## OpenSSH configuration
 
@@ -60,7 +61,9 @@
 ## Signing setups and host keys (inventory, not findings)
 
 - CI and release files (`.github/workflows/*`, `.gitlab-ci.yml`, `.circleci/config.yml`, `azure-pipelines.yml`, `Jenkinsfile`, `bitbucket-pipelines.yml`, `.buildkite/*`, `.goreleaser.yml`): cosign, sigstore/attestation actions, `gpg --sign`, `codesign`, `signtool sign`, `jarsigner`, `notation sign`, `npm publish --provenance`, goreleaser `signs`
+- Git commit and tag signing (`git commit -S`, `git tag -s`, `commit.gpgsign`, `gpg.format`, `user.signingkey`) in CI files and a `.gitconfig` kept in the repository
 - `package.json` `publishConfig.provenance`, `.npmrc` `provenance=true`
+- `ssh_host_*_key.pub` files are labelled as SSH host keys
 - sshd `HostKey` and `HostCertificate` paths (the files are not read)
 - The keys these use live outside the repository, so their algorithms are not known and nothing is classified; each entry says to check it. They do not change the scan status.
 
@@ -72,9 +75,9 @@
 
 The base revision is read from git objects in memory (`git ls-tree`, `git cat-file --batch`): nothing is checked out, written to disk or run from it, and the working tree's `.gitignore`, the dependency-directory rule and `--exclude` apply to both sides. Both sides are scanned by the same code and rules. Lockfiles and runtimes are not compared.
 
-- Regressions (exit 1): a new finding that needs attention (a downgrade when the same file and kind of setting had an approved or post-quantum use), a post-quantum or hybrid use removed and not replaced by another in the same file and kind of setting, and a file that can no longer be inspected (new symlink, binary key store, oversized or binary file). With `--strict-incomplete`, new files in an unsupported language too.
+- Regressions (exit 1): a lockfile this change touched that can no longer be read, a new finding that needs attention (a downgrade when the same file and kind of setting had an approved or post-quantum use), a post-quantum or hybrid use removed and not replaced by another in the same file and kind of setting, and a file that can no longer be inspected (new symlink, binary key store, oversized or binary file). With `--strict-incomplete`, new files in an unsupported language too.
 - Warnings: new files in an unsupported language, and a classical fallback added to an OpenSSH list whose preferred algorithm did not change.
-- A use that only moved (another line, or another file with the same evidence) is not new. Findings are compared by their key (pattern, file, algorithm, evidence), counted, so a second copy of an existing use is new.
+- A use that only moved (another line, or another file with the same evidence and the same class) is not new. Each removed post-quantum use needs its own replacement. Tracked files are compared even when `.gitignore` matches them, as in the working-tree scan. Findings are compared by their key (pattern, file, algorithm, evidence), counted, so a second copy of an existing use is new.
 
 ## Searching (`scan --algorithm X`)
 

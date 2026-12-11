@@ -28,7 +28,9 @@ PY_PROBE = r"""
 import json, ssl, sys
 r = {"runtime": "python", "version": "%d.%d.%d" % sys.version_info[:3], "openssl": ssl.OPENSSL_VERSION, "caps": {}}
 try:
-    ssl.create_default_context().set_ecdh_curve("X25519MLKEM768")
+    ctx = ssl.create_default_context()
+    # set_groups takes TLS group names; set_ecdh_curve only takes curve names.
+    (getattr(ctx, "set_groups", None) or ctx.set_ecdh_curve)("X25519MLKEM768")
     r["caps"]["tls-hybrid"] = True
 except Exception:
     r["caps"]["tls-hybrid"] = False

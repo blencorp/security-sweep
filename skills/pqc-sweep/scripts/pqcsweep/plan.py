@@ -80,7 +80,7 @@ def fix_dir(run_dir, finding):
 
 def _runtime_for(f):
     if f["source"] == "config":
-        return "openssl"
+        return "envoy" if f["pattern"].startswith("envoy-") else "openssl"
     if f["source"] == "ssh-config":
         return "ssh"
     if f["pattern"] == "webcrypto":
@@ -91,6 +91,10 @@ def _runtime_for(f):
 def _readiness(rt, cap, decl, probes):
     if not cap:
         return {"state": "available", "detail": "no new runtime capability needed"}
+    if rt == "envoy":
+        return {"state": "unknown",
+                "detail": "Envoy uses BoringSSL, which pqc-sweep cannot probe; check that your Envoy build offers the target "
+                          "group before changing it"}
     if rt == "browser":
         return {"state": "unknown", "detail": "WebCrypto support depends on the browsers you support; not probed"}
     if rt in ("openssl", "ssh"):
@@ -160,7 +164,7 @@ def plan_one(f, scan, usage=None):
             p["footprint"] = []
             return p
         route = _ssh_route(f)
-    elif usage == "key-establishment" and f["source"] == "config":
+    elif usage == "key-establishment" and (f["source"] == "config" or f["pattern"] in ("node-tls-groups", "py-tls-groups")):
         route = "tls-key-establishment"
     mig = rules.load()["migrations"].get(route)
     if not mig:
@@ -237,6 +241,8 @@ def unblock(f, p):
         return "find out which peers need the appended algorithm; remove it once none do"
     if f.get("source") == "ssh-config" and p["usage"] in ("signature", "signature-verification"):
         return "an OpenSSH release with a post-quantum signature algorithm, then new host and user keys"
+    if ready == "unknown" and why.startswith("Envoy"):
+        return "confirm that your Envoy build offers the hybrid group, outside pqc-sweep"
     if ready == "unknown":
         m = re.search(r"--[\w-]+-cmd", why)
         return "probe the runtime production uses: scan again with %s" % (m.group(0) if m else "the matching --*-cmd")

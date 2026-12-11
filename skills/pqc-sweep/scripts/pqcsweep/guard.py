@@ -61,18 +61,16 @@ class GitSource:
         self._batch = None
 
     def files(self, exclude=()):
-        """Tracked files at the revision, with the scan's own exclusions:
-        dependency directories, --exclude globs, and paths the working tree's
-        .gitignore ignores (the same rule the working-tree scan uses)."""
-        paths = [p for p in sorted(self.entries)
-                 if not any(part in lockfiles.SKIP_DIRS for part in p.split("/")[:-1])
-                 and not inventory.excluded(p, exclude)]
-        if paths:
-            r = subprocess.run(["git", "-C", self.repo, "check-ignore", "--no-index", "-z", "--stdin"],
-                               input="\0".join(paths).encode() + b"\0", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            ignored = {x for x in r.stdout.decode("utf-8", "replace").split("\0") if x}
-            paths = [p for p in paths if p not in ignored]
-        return paths
+        """Tracked files at the revision, with the scan's own exclusions
+        (dependency directories, --exclude globs). Tracked files are scanned
+        even when .gitignore matches them, as in the working-tree scan."""
+        return [p for p in sorted(self.entries)
+                if not any(part in lockfiles.SKIP_DIRS for part in p.split("/")[:-1])
+                and not inventory.excluded(p, exclude)]
+
+    def blob(self, rel):
+        e = self.entries.get(rel)
+        return e[2] if e else None
 
     def islink(self, rel):
         return self.entries.get(rel, ("",))[0] == "120000"
@@ -113,7 +111,17 @@ def scan_base(repo, ref, exclude=()):
         findings, warnings, _, scanned, not_scanned, skipped = inventory.scan_files(src, src.files(exclude))
     finally:
         src.close()
-    return {"ref": ref, "commit": src.commit, "records": findings, "not_scanned": not_scanned, "skipped": skipped}
+    return {"ref": ref, "commit": src.commit, "records": findings, "not_scanned": not_scanned, "skipped": skipped,
+            "blobs": {rel: e[2] for rel, e in src.entries.items()}, "repo": repo}
+
+
+def _changed(base, rel):
+    """Did this change touch rel (new, or different from the base revision)?"""
+    if rel not in base.get("blobs", {}):
+        return True
+    r = subprocess.run(["git", "-C", base["repo"], "hash-object", "--", rel], stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL)
+    return r.returncode != 0 or r.stdout.decode().strip() != base["blobs"][rel]
 
 
 def _brief(f):
@@ -145,11 +153,14 @@ def compare(base, head, strict_incomplete=False):
     new = Counter(_gkey(f) for f in head_records) - Counter(_gkey(f) for f in base["records"])
     gone = Counter(_gkey(f) for f in base["records"]) - Counter(_gkey(f) for f in head_records)
 
-    # A record that only moved to another file is not new.
+    # A record that only moved to another file is not new, as long as it is
+    # classified the same there (sshd_config and ssh_config class SHA-1
+    # differently).
     moved = 0
     for k in list(new):
         for g in list(gone):
-            if new[k] and gone[g] and _fileless(k) == _fileless(g):
+            same = (by_key_head[k]["class"], by_key_head[k]["usage"]) == (by_key_base[g]["class"], by_key_base[g]["usage"])
+            if new[k] and gone[g] and same and _fileless(k) == _fileless(g):
                 n = min(new[k], gone[g])
                 new[k] -= n
                 gone[g] -= n
@@ -164,14 +175,21 @@ def compare(base, head, strict_incomplete=False):
         downgrade = any(by_key_base[g]["file"] == f["file"] and by_key_base[g]["pattern"] == f["pattern"]
                         and not rules.needs_attention(by_key_base[g]["class"]) for g in gone)
         regressions.append(dict(_brief(f), kind="downgrade" if downgrade else "new finding", count=new[k]))
+    # Each removed post-quantum use needs its own replacement: one new hybrid
+    # group does not excuse two removed ones.
+    spare = Counter()
+    for k, n in new.items():
+        if by_key_head[k]["class"] in PQ_CLASSES:
+            spare[(by_key_head[k]["file"], by_key_head[k]["pattern"])] += n
     for g in sorted(gone):
         b = by_key_base[g]
         if b["class"] not in PQ_CLASSES:
             continue
-        replaced = any(by_key_head[k]["file"] == b["file"] and by_key_head[k]["pattern"] == b["pattern"]
-                       and by_key_head[k]["class"] in PQ_CLASSES for k in new)
-        if not replaced:
-            regressions.append(dict(_brief(b), kind="post-quantum use removed", count=gone[g]))
+        slot = (b["file"], b["pattern"])
+        covered = min(spare[slot], gone[g])
+        spare[slot] -= covered
+        if gone[g] > covered:
+            regressions.append(dict(_brief(b), kind="post-quantum use removed", count=gone[g] - covered))
 
     # OpenSSH lists: a fallback added behind the same preferred algorithm
     # leaves the directive's finding as it was, so compare members too.
@@ -196,6 +214,16 @@ def compare(base, head, strict_incomplete=False):
         else:
             regressions.append({"kind": "not inspected", "file": s["path"], "evidence": s["reason"], "line": 0,
                                 "algorithm": "-", "class": "-", "usage": "-", "pattern": "-", "count": 1})
+    # A lockfile or source file this change touched that can no longer be
+    # read fully is a coverage regression; one that was already like that is not.
+    for problem in head["coverage"].get("lockfile_problems", []):
+        rel = problem.split(":", 1)[0]
+        if _changed(base, rel):
+            regressions.append({"kind": "not inspected", "file": rel, "evidence": problem.split(": ", 1)[-1], "line": 0,
+                                "algorithm": "-", "class": "-", "usage": "-", "pattern": "-", "count": 1})
+    for w in head["coverage"].get("warnings", []):
+        if _changed(base, w.split(":", 1)[0]):
+            warnings.append(w)
     for lang, n in sorted(head["coverage"]["not_scanned"].items()):
         before = base["not_scanned"].get(lang, 0)
         if n > before:

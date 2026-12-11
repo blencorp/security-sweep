@@ -123,6 +123,7 @@ def check(repo, run_dir, scan, fid, tests=None):
         introduced = [x for x in introduced if not (x["pattern"] in ("ssh-member", "ssh-sha1") and _near(rec, x, repo)
                                                     and (x.get("member") or "").lower() in listed)]
     exclusions_ok = rec["finding"].get("pattern") != "ssh-kex-removed" or _exclusions_kept(repo, rec)
+    list_ok = rec["finding"].get("pattern") not in ("ssh-member", "ssh-sha1") or _member_removed(repo, rec)
 
     if tests is None:
         tests = prior.get("tests") if prior.get("checked_snapshot") == snapshot.take(repo) else None
@@ -145,6 +146,8 @@ def check(repo, run_dir, scan, fid, tests=None):
         status = "introduced"
     elif not exclusions_ok:
         status = "exclusions_changed"
+    elif not list_ok:
+        status = "list_changed"
     elif p.get("target_algorithms") and not target_seen:
         status = "no_target"
     elif tests is None:
@@ -226,10 +229,14 @@ def _repreferred(rec, after, others_gone, introduced):
     anything else still counts."""
     f = rec["finding"]
     listed = {n.lower() for n in f.get("list") or []} - {(f.get("member") or "").lower()}
+    kw = (f.get("keyword") or "").lower()
     now_dirs = [x for x in after if x["pattern"] in _SSH_DIRECTIVES and x["file"] == f["file"]
-                and (x.get("preferred") or "").lower() in listed]
-    pids = {x["pattern"] for x in now_dirs}
+                and (x.get("preferred") or "").lower() in listed and x["evidence"].lower().startswith(kw + " ")]
     member = (f.get("member") or "").lower()
+    # Only this directive's own finding may go (its preferred entry changed,
+    # or it held only this member); _member_removed checks the list itself.
+    d = f.get("directive") or [None, None, None]
+    own = "|".join((d[0] or "", f["file"], d[1] or "", d[2] or ""))
 
     def same_member(k):
         # The member's other finding (its own class, or its SHA-1) goes with it.
@@ -237,9 +244,41 @@ def _repreferred(rec, after, others_gone, introduced):
         ev = ev.lower()
         return pid in ("ssh-member", "ssh-sha1") and rel == f["file"] and \
             (ev.endswith(" ... " + member) or ev.endswith(" ... " + member + " (sha-1)"))
-    gone = [k for k in others_gone if not (k.split("|")[0] in pids and k.split("|")[1] == f["file"]) and not same_member(k)]
+    gone = [k for k in others_gone if k != own and not same_member(k)]
     keep = [x for x in introduced if not (x["pattern"] in _SSH_DIRECTIVES and x in now_dirs)]
     return gone, keep
+
+
+def _directive_specs(repo, rec, keyword):
+    """[(operator+list)] of the directives named keyword near the finding."""
+    from . import configs
+    f = rec["finding"]
+    try:
+        with open(os.path.join(repo, f["file"]), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    out = []
+    for m in configs._SSH_LIST.finditer(text):
+        x = {"file": f["file"], "line": text.count("\n", 0, m.start()) + 1}
+        if m.group(1).lower() == keyword.lower() and _near(rec, x, repo):
+            out.append(m.group(2).strip('"'))
+    return out
+
+
+def _member_removed(repo, rec):
+    """Removing one member of an OpenSSH list must leave exactly the other
+    members, in order, with the same operator; with no members left, the
+    directive goes (OpenSSH's default applies)."""
+    f = rec["finding"]
+    member = (f.get("member") or "").lower()
+    rest = [n for n in f.get("list") or [] if n.lower() != member]
+    specs = _directive_specs(repo, rec, f.get("keyword") or "")
+    if specs is None:
+        return False
+    if not rest:
+        return specs == []
+    return specs == [(f.get("operator") or "") + ",".join(rest)]
 
 
 def _exclusions_kept(repo, rec):
@@ -249,7 +288,8 @@ def _exclusions_kept(repo, rec):
     f = rec["finding"]
     kept = {n.lower() for n in f.get("kept_exclusions") or []}
     if not kept:
-        return True
+        # Nothing else was excluded: the directive goes, not an empty list.
+        return not [s for s in (_directive_specs(repo, rec, "KexAlgorithms") or []) if s.strip("-^+ ") == ""]
     try:
         with open(os.path.join(repo, f["file"]), encoding="utf-8", errors="replace") as fh:
             text = fh.read()

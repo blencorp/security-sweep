@@ -24,7 +24,11 @@ _CI = [
     ("jarsigner", re.compile(r"\bjarsigner\b")),
     ("npm provenance", re.compile(r"\bnpm\s+publish\b[^\n]*--provenance\b")),
     ("notation", re.compile(r"\bnotation\s+sign\b")),
+    ("git signing", re.compile(r"\bgit\b[^\n]*\s(?:commit|tag)\b[^\n]*\s-(?:S|s|-gpg-sign|-sign)\b|"
+                               r"\b(?:commit|tag)\.gpg[Ss]ign\b|\bgpg\.format\b|\buser\.signingkey\b")),
 ]
+# A git config kept in the repository.
+GIT_CONFIGS = (".gitconfig", ".git-config", "gitconfig")
 _RELEASE = [("goreleaser signs", re.compile(r"^\s*(?:signs|docker_signs)\s*:", re.M))]
 _HOSTKEY = re.compile(r"^[ \t]*HostKey(?:[ \t]*=[ \t]*|[ \t]+)(\S+)", re.M | re.I)
 _HOSTCERT = re.compile(r"^[ \t]*HostCertificate(?:[ \t]*=[ \t]*|[ \t]+)(\S+)", re.M | re.I)
@@ -52,6 +56,10 @@ def scan_text(rel, text, ssh_server=False):
             for m in rx.finditer(text):
                 out.append({"tool": tool, "file": rel, "line": _line(text, m.start()),
                             "evidence": m.group(0).strip()[:80], "note": NOTE})
+    if os.path.basename(rel).lower() in GIT_CONFIGS:
+        for m in re.finditer(r"^\s*(gpgsign|format|signingkey)\s*=\s*(\S+)", text, re.M | re.I):
+            out.append({"tool": "git signing", "file": rel, "line": _line(text, m.start()),
+                        "evidence": m.group(0).strip()[:80], "note": NOTE})
     if os.path.basename(rel) == "package.json":
         try:
             data = json.loads(text)

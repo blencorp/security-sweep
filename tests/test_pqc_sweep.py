@@ -1904,6 +1904,149 @@ class OtherConfigTest(unittest.TestCase):
         self.assertEqual(sum("IPsec configuration" in r for r in scan["incomplete"]), 2)
 
 
+class BuildReviewTest(unittest.TestCase):
+    """Reproductions from the three-way review of the build, 2026-12-11."""
+
+    def _p(self, files, probe=PROBE_SSH_MLKEM):
+        return SshConfigTest._project(self, files, probe)
+
+    def _fix(self, e, pred, old, new, rel="etc/ssh/sshd_config"):
+        _, scan = e.json("scan", "--repo", e.repo)
+        f = [x for x in scan["findings"] if pred(x)][0]
+        e.run("plan", "--repo", e.repo, "--fix", f["id"], "--approve", "migration")
+        e.edit(rel, old, new)
+        _, res = e.json("check", f["id"], "--repo", e.repo, "--tests", "pass")
+        return res["status"]
+
+    def test_member_removal_must_not_touch_other_members(self):
+        conf = "MACs hmac-sha2-256,hmac-sha1,hmac-sha2-512\n"
+        e = self._p({"etc/ssh/sshd_config": conf})
+        self.assertEqual(self._fix(e, lambda f: f["pattern"] == "ssh-member", conf, "MACs hmac-sha2-256\n"), "list_changed")
+        e = self._p({"etc/ssh/sshd_config": conf})
+        self.assertEqual(self._fix(e, lambda f: f["pattern"] == "ssh-member", conf, "MACs hmac-sha2-256,hmac-sha2-512\n"),
+                         "migrated")
+
+    def test_member_removal_must_not_delete_another_block(self):
+        conf = "MACs hmac-sha2-256,hmac-sha1\nMatch User x\n  MACs hmac-md5\n"
+        e = self._p({"etc/ssh/sshd_config": conf})
+        self.assertNotEqual(self._fix(e, lambda f: f["pattern"] == "ssh-member" and f["line"] == 1, conf,
+                                      "MACs hmac-sha2-256\nMatch User x\n"), "migrated")
+
+    def test_sole_member_removal_deletes_the_directive(self):
+        e = self._p({"etc/ssh/sshd_config": "Port 22\nHostKeyAlgorithms ssh-rsa\n"})
+        self.assertEqual(self._fix(e, lambda f: f["pattern"] == "ssh-sha1", "HostKeyAlgorithms ssh-rsa\n", ""), "migrated")
+
+    def test_unremoving_mlkem_next_to_sntrup(self):
+        conf = "KexAlgorithms -mlkem768x25519-sha256,sntrup761x25519-sha512\n"
+        e = self._p({"etc/ssh/sshd_config": conf})
+        self.assertEqual(self._fix(e, lambda f: f["algorithm"] == "SSH-PQ-KEX-REMOVED", conf,
+                                   "KexAlgorithms -sntrup761x25519-sha512\n"), "migrated")
+
+    def test_empty_list_is_not_a_fix(self):
+        e = self._p({"etc/ssh/sshd_config": "KexAlgorithms -mlkem*\n"})
+        self.assertEqual(self._fix(e, lambda f: f["algorithm"] == "SSH-PQ-KEX-REMOVED", "KexAlgorithms -mlkem*\n",
+                                   'KexAlgorithms ""\n'), "exclusions_changed")
+
+    def test_aes_size_and_mode_come_from_the_call(self):
+        hits = patterns.scan_text("Cipher(algorithms.AES128(k), modes.GCM(iv))\n", "py")[0]
+        self.assertEqual(hits[0][5], "aes-128-gcm")
+        hits = patterns.scan_text("Cipher(algorithms.AES(k), modes.CBC(iv))\nunused = modes.GCM(iv)\n", "py")[0]
+        self.assertEqual(hits[0][5], "AES")
+
+    def test_python_names_built_at_run_time_are_dynamic(self):
+        hits = [(h[0], h[2]) for h in patterns.scan_text('hashlib.new("sha256" + s)\nhmac.new(k, m, algo)\n', "py")[0]]
+        self.assertEqual(hits, [("py-hashlib-dynamic", "dynamic"), ("py-hmac-dynamic", "dynamic")])
+
+    def test_kms_names_are_exact(self):
+        hits = configs.scan_terraform('key_spec = "ML_DSA_BOGUS"\nalgorithm = "ECDSA"\nkey_spec = "SYMMETRIC_DEFAULT"\n')[0]
+        self.assertEqual([h[2] for h in hits], ["unrecognized:ML_DSA_BOGUS", "ECDSA"])
+
+    def test_envoy_json_and_max_version(self):
+        hits = configs.scan_envoy('{"tls_params":{"tls_minimum_protocol_version":"TLSv1_2","tls_maximum_protocol_version":"TLSv1_2",'
+                                  '"ecdh_curves":["X25519"]}}')
+        self.assertEqual(sorted((h[0], h[2], h[5]) for h in hits),
+                         [("envoy-curves", "ECDH", "X25519"), ("envoy-tls-min", "TLS<1.3", "TLSv1.2")])
+
+    def test_envoy_is_never_approved_on_the_openssl_probe(self):
+        probe = dict(PROBE_NODE22_NO_PQC, openssl={"runtime": "openssl", "version": "OpenSSL 3.5.0", "local": False,
+                                                   "command": "server-openssl", "caps": {"tls-hybrid": True}})
+        e = self._p({"envoy.yaml": "tls_params:\n  ecdh_curves: [X25519]\n"}, probe)
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual((plans[0]["status"], plans[0]["readiness"]["state"]), ("blocked", "unknown"))
+
+    def test_code_tls_groups_need_the_tls_hybrid_capability(self):
+        probe = {"node": {"runtime": "node", "version": "22.11.0", "local": False, "command": "prod-node",
+                          "caps": {"ml-kem": False, "ml-dsa": False, "tls-hybrid": True}}, "php": None, "openssl": None}
+        e = self._p({"src/s.js": "tls.createServer({ecdhCurve: 'prime256v1'});\n"}, probe)
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual(plans[0]["status"], "needs your approval")
+        self.assertIn("X25519MLKEM768", plans[0]["target"])
+
+    def test_haproxy_versions_turned_off_one_by_one(self):
+        hits = configs.scan_haproxy("frontend f\n  bind :443 ssl crt /c.pem no-sslv3 no-tlsv10 no-tlsv11\n")
+        self.assertEqual([(h[2], h[5]) for h in hits], [("TLS<1.3", "TLSv1.2 TLSv1.3")])
+
+    def test_long_lines_with_a_common_prefix_are_two_findings(self):
+        a = "ssl_conf_command Groups " + ":".join(["X25519"] * 12)
+        e = self._p({"nginx/s.conf": a + ":prime256v1;\n" + a + ":secp384r1;\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(len({f["key"] for f in scan["findings"]}), 2)
+
+    def test_tls_group_lists_record_members(self):
+        e = self._p({"nginx/s.conf": "ssl_ecdh_curve X25519MLKEM768:X25519;\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual([m["name"] for m in scan["inventory"][0]["members"]], ["X25519MLKEM768", "X25519"])
+
+    def test_git_signing_host_keys_ingress_and_python_lockfiles(self):
+        e = self._p({".github/workflows/r.yml": "run: git tag -s v1 -m v1\n", ".gitconfig": "[commit]\n  gpgsign = true\n",
+                     "k8s/ing.yaml": "kind: Ingress\nspec:\n  tls:\n  - hosts: [a]\n", "requirements.txt": "cryptography==44\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(sorted({x["tool"] for x in scan["signing"]}), ["git signing"])
+        reasons = " ".join(s["reason"] for s in scan["coverage"]["skipped"])
+        self.assertIn("Kubernetes Ingress/Gateway", reasons)
+        self.assertIn("Python dependency lockfile", reasons)
+
+
+@unittest.skipUnless(shutil.which("git"), "git not on PATH")
+class GuardReviewTest(unittest.TestCase):
+    def _repo(self, files):
+        return GuardTest._repo(self, files)
+
+    def _guard(self, e, *extra):
+        return GuardTest._guard(self, e, *extra)
+
+    def test_a_move_that_changes_the_class_is_a_regression(self):
+        e = self._repo({"etc/ssh/ssh_config": "HostKeyAlgorithms ssh-rsa\n"})
+        os.makedirs(os.path.join(e.repo, "etc/ssh2"))
+        os.rename(os.path.join(e.repo, "etc/ssh/ssh_config"), os.path.join(e.repo, "etc/ssh2/sshd_config"))
+        code, cmp = self._guard(e)
+        self.assertEqual(code, 1, cmp)
+
+    def test_each_removed_hybrid_needs_its_own_replacement(self):
+        e = self._repo({"nginx/a.conf": "ssl_ecdh_curve X25519MLKEM768;\nssl_ecdh_curve X25519MLKEM768;\n"})
+        GuardTest._write(self, e, "nginx/a.conf", "ssl_ecdh_curve SecP256r1MLKEM768;\n")
+        code, cmp = self._guard(e)
+        self.assertEqual(code, 1)
+        self.assertEqual([r["count"] for r in cmp["regressions"]], [1])
+
+    def test_a_lockfile_the_change_breaks_is_a_regression(self):
+        e = self._repo({"package.json": '{"name": "x"}', "package-lock.json": '{"name": "x", "lockfileVersion": 3, "packages": {}}'})
+        GuardTest._write(self, e, "package-lock.json", "{bad")
+        code, cmp = self._guard(e)
+        self.assertEqual(code, 1, cmp)
+
+    def test_tracked_files_matched_by_gitignore_are_compared_the_same_way(self):
+        e = self._repo({".gitignore": "*.conf\n", "src/a.js": "x;\n"})
+        GuardTest._write(self, e, "nginx.conf", "ssl_protocols TLSv1.2;\n")
+        g = ["git", "-C", e.repo, "-c", "user.email=t@example.com", "-c", "user.name=t"]
+        subprocess.run(g + ["add", "-f", "nginx.conf"], check=True)
+        subprocess.run(g + ["commit", "-qm", "conf"], check=True)
+        code, cmp = self._guard(e)
+        self.assertEqual((code, cmp["regressions"]), (0, []))
+
+
 class PlanPriorityTest(unittest.TestCase):
     def test_key_establishment_then_signatures_then_the_rest(self):
         e = Env("app")

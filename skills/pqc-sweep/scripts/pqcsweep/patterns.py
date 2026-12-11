@@ -362,10 +362,12 @@ _PYQ = r"""(['"])"""
 _PY_NOT_LITERAL = r"(?!(?:[rRbBuU]{0,2})(['\"])[\w./-]+\1\s*[,)])"
 _p("py-hashlib", PY, r"\bhashlib\.(md5|sha1|sha224|sha256|sha384|sha512|sha512_224|sha512_256|sha3_224|sha3_256|sha3_384|"
    r"sha3_512|shake_128|shake_256|blake2b|blake2s)\s*\(", "pyhash", 1)
-_p("py-hashlib-new", PY, r"\bhashlib\.new\s*\(\s*" + _PYQ + r"([\w./-]+)\1", "pyhash", 2)
+_p("py-hashlib-new", PY, r"\bhashlib\.new\s*\(\s*" + _PYQ + r"([\w./-]+)\1(?=\s*[,)])", "pyhash", 2)
 _p("py-hashlib-dynamic", PY, r"\bhashlib\.new\s*\(\s*" + _PY_NOT_LITERAL, "dynamic", usage="hash")
 _p("py-hmac", PY, r"\bhmac\.(?:new|digest)\s*\((?:[^;()]|\([^()]*\))*?(?:hashlib\.(\w+)|" + _PYQ + r"([\w-]+)\2)\s*\)",
    "pymac", 1)
+# Any other hmac call: its digest is a variable or an expression.
+_p("py-hmac-dynamic", PY, r"\bhmac\.(?:new|digest)\s*\(", "dynamic", usage="mac")
 _p("py-hashes", PY, r"\bhashes\.(MD5|SHA1|SHA224|SHA256|SHA384|SHA512|SHA512_224|SHA512_256|SHA3_224|SHA3_256|SHA3_384|"
    r"SHA3_512|SHAKE128|SHAKE256|BLAKE2b|BLAKE2s|SM3)\s*\(", "pyhash", 1)
 _p("py-cipher", PY, r"\balgorithms\.(AES|AES128|AES256|TripleDES|ChaCha20|Blowfish|ARC4|CAST5|IDEA|SEED|SM4|Camellia)\s*\(",
@@ -599,7 +601,7 @@ def _evidence(p, m):
         prefix = m.group(0)[len(m.group(0).split("(", 1)[0]) + 1:cut - 1]
         if re.search(r"['\"`]", prefix):
             ev = re.sub(r"\s+", " ", "%s(..., %s" % (head, lit)).strip()
-    return ev[:80]
+    return ev
 
 
 def scan_text(text, lang):
@@ -648,8 +650,8 @@ def scan_text(text, lang):
                 # The key decides the AES size in these APIs; the mode is in
                 # the call or next to it.
                 near = _call_window(clean, m.start())
-                if tok in ("AESGCM",) or (tok in ("AES", "AES128", "AES256") and re.search(r"modes\.GCM\b|MODE_GCM\b", near)):
-                    tok = "aes-gcm"
+                if tok == "AESGCM" or (tok in ("AES", "AES128", "AES256") and re.search(r"modes\.GCM\b|MODE_GCM\b", near)):
+                    tok = {"AES128": "aes-128-gcm", "AES256": "aes-256-gcm"}.get(tok, "aes-gcm")
             if p["id"] == "sodium-aead-aes":
                 tok = "aes-256-gcm"   # the only cipher this Sodium API offers
             elif p["kind"] == "sodium":
