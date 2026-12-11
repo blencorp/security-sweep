@@ -213,6 +213,36 @@ def _ssh_blocked(f, usage):
     return None
 
 
+def unblock(f, p):
+    """What would have to change for a blocked finding to be migrated: one
+    line for the blocked-findings table. Derived from why it is blocked."""
+    if p.get("status") != "blocked":
+        return None
+    why = p.get("why", "")
+    ready = (p.get("readiness") or {}).get("state")
+    if "key material" in why or "binary" in why and "never copies" in why:
+        return "move the key out of the planned file (and rotate it), then plan again"
+    if f["algorithm"] == "dynamic" or f["algorithm"].startswith("unrecognized:"):
+        return "find where the algorithm is chosen, or what this name is, and classify it"
+    if f["algorithm"] == "UNKNOWN-PUBLIC-KEY":
+        return "find where the key is created or loaded and migrate that finding"
+    if p["usage"] == "undetermined":
+        return "find out whether the key signs or establishes keys, then plan with --usage"
+    if f.get("source") == "ssh-config" and f["pattern"].endswith("-added"):
+        return "find out which peers need the appended algorithm; remove it once none do"
+    if f.get("source") == "ssh-config" and p["usage"] in ("signature", "signature-verification"):
+        return "an OpenSSH release with a post-quantum signature algorithm, then new host and user keys"
+    if ready == "unknown":
+        m = re.search(r"--[\w-]+-cmd", why)
+        return "probe the runtime production uses: scan again with %s" % (m.group(0) if m else "the matching --*-cmd")
+    if ready == "missing":
+        m = re.match(r"(\S+) is not available in (.+?) \(", p["readiness"].get("detail", ""))
+        if m:
+            return "%s in %s: upgrade it or add a library, as a separate change" % (m.group(1), m.group(2))
+        return "a runtime or library that supports the target, as a separate change"
+    return "see why"
+
+
 def priority(p):
     """1-based tier from rules.json 'priorities': a tier naming the finding's
     class wins (already disallowed comes first), then one naming its usage;
@@ -233,8 +263,12 @@ def plan_all(scan):
     tier."""
     plans = [plan_one(f, scan) for f in scan["findings"]]
     roles = {f["id"]: f.get("role") for f in scan["findings"]}
+    by_id = {f["id"]: f for f in scan["findings"]}
     for p in plans:
         p["priority"] = priority(p)
+        u = unblock(by_id[p["id"]], p)
+        if u:
+            p["unblock"] = u
         if roles.get(p["id"]):
             p["role"] = roles[p["id"]]
     # Within a tier, CA certificates first: everything they issued depends on them.

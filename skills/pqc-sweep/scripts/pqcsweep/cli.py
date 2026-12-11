@@ -149,8 +149,10 @@ def cmd_report(args):
     out = state.run_dir(repo, args.out)
     scan = _load_scan(repo, out)
     fixes = fix.with_staleness(repo, fix.all_fixes(out))
+    plans = plan.plan_all(scan)
     if args.json:
-        _print(json.dumps({"scan_status": scan["status"], "fixes": [r for _, _, r in fixes]}, indent=2))
+        _print(json.dumps({"scan_status": scan["status"], "fixes": [r for _, _, r in fixes],
+                           "blocked": report.blocked_rows(plans)}, indent=2))
     else:
-        _print(report.final_markdown(scan, fixes))
+        _print(report.final_markdown(scan, fixes, plans))
     return 2 if scan["status"] == "INCOMPLETE" else 0

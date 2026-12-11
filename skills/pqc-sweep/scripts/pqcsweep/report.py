@@ -142,7 +142,16 @@ def plan_markdown(plans):
     return "\n".join(out).rstrip() + "\n"
 
 
-def final_markdown(scan, fixes):
+def blocked_rows(plans):
+    """Blocked findings with what would unblock each, and empty columns for
+    the team to fill in (owner, interim mitigation, recheck date). Nothing
+    is stored: the table is regenerated from the scan each time."""
+    return [{"id": p["id"], "algorithm": p["algorithm"], "file": p["file"], "line": p["line"], "why": p.get("why", ""),
+             "unblock": p.get("unblock", ""), "owner": None, "mitigation": None, "recheck": None}
+            for p in plans if p["status"] == "blocked"]
+
+
+def final_markdown(scan, fixes, plans=()):
     out = ["# pqc-sweep report: %s" % os.path.basename(scan["repo"].rstrip("/")), "", _status_line(scan), ""]
     records = {(rec["plan"]["id"], rec["plan"]["key"]): (rec, res) for _, rec, res in fixes}
     current = {(x["id"], x["key"]) for x in scan["findings"]}
@@ -174,6 +183,16 @@ def final_markdown(scan, fixes):
         for rec, res in earlier:
             p = rec["plan"]
             out.append("| %s | %s | %s:%d | %s |" % (p["id"], _md(p["algorithm"]), _md(p["file"]), p["line"], _md(outcome(res))))
+        out.append("")
+    blocked = blocked_rows(plans)
+    if blocked:
+        out += ["## Blocked: what would unblock each", "",
+                "Owner, interim mitigation and recheck date are for you to fill in; pqc-sweep stores nothing.", "",
+                "| ID | Algorithm | Where | To unblock | Owner | Interim mitigation | Recheck |",
+                "| --- | --- | --- | --- | --- | --- | --- |"]
+        for b in blocked:
+            out.append("| %s | %s | %s:%d | %s |  |  |  |" % (b["id"], _md(b["algorithm"]), _md(b["file"]), b["line"],
+                                                            _md(b["unblock"])))
         out.append("")
     migrated = [r for _, _, r in fixes if r.get("status") == "migrated" and not r.get("stale")]
     untested = [r for _, _, r in fixes if r.get("status") == "applied_untested" and not r.get("stale")]

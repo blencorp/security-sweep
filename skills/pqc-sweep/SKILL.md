@@ -43,7 +43,7 @@ Find every place the project uses cryptography, say what NIST says about each, a
    4. `SWEEP check <ID> --repo <repo>`. It confirms only the listed files changed, the finding is gone, the planned target appears at that call site, and nothing weaker was introduced. It proves the call site changed, not that the new code runs: show the user the diff it prints.
    5. Run the tests and compare with the baseline. Record it: `SWEEP check <ID> --repo <repo> --tests pass` (no new failures), `fail`, or `none` (no tests exist).
    6. **Keep or revert.** If the check or the tests fail: `SWEEP revert <ID> --repo <repo> --reason "<why>"`, undo anything it lists as outside the plan, report why, and move on.
-5. **Report.** `SWEEP report --repo <repo>` and relay it, including what the scan could not see.
+5. **Report.** `SWEEP report --repo <repo>` and relay it, including what the scan could not see and the blocked-findings table (what would unblock each; owner, interim mitigation and recheck date are left for the team).
 
 ## Reading the output
 

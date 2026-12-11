@@ -1714,6 +1714,22 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(scan["schema"], 1)
 
 
+class BlockedTableTest(unittest.TestCase):
+    def test_report_lists_blocked_findings_with_what_would_unblock_them(self):
+        e = Env("app")
+        self.addCleanup(e.close)
+        _, scan = e.json("scan", "--repo", e.repo)
+        _, rep = e.json("report", "--repo", e.repo)
+        rows = {b["id"]: b for b in rep["blocked"]}
+        ecdh = _by(scan["findings"], "ECDH", "src/tokens.js")[0]["id"]
+        nginx = _by(scan["findings"], "ECDH", "nginx/site.conf")[0]["id"]
+        self.assertEqual(rows[ecdh]["unblock"], "ml-kem in node 22.11.0: upgrade it or add a library, as a separate change")
+        self.assertIn("--openssl-cmd", rows[nginx]["unblock"])
+        self.assertEqual({rows[ecdh][k] for k in ("owner", "mitigation", "recheck")}, {None})
+        _, out = e.run("report", "--repo", e.repo)
+        self.assertIn("| Owner | Interim mitigation | Recheck |", out)
+
+
 class PlanPriorityTest(unittest.TestCase):
     def test_key_establishment_then_signatures_then_the_rest(self):
         e = Env("app")
