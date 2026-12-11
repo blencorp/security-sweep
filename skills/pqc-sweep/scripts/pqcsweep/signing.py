@@ -18,14 +18,17 @@ RELEASE_FILES = re.compile(r"(?:^|/)\.?goreleaser\.ya?ml$")
 _CI = [
     ("cosign", re.compile(r"\bcosign\s+(?:sign|sign-blob|attest)\b|sigstore/cosign-installer")),
     ("sigstore", re.compile(r"sigstore/gh-action-sigstore-python|actions/attest-build-provenance|\bslsa-github-generator\b")),
-    ("gpg", re.compile(r"\bgpg2?\b[^\n]*--(?:detach-sign|clearsign|sign)\b|crazy-max/ghaction-import-gpg")),
-    ("codesign", re.compile(r"\bcodesign\b[^\n]*(?:--sign|-s)\b")),
+    # The evidence is only the tool, never the arguments around it (a literal
+    # --passphrase or token): the flag that makes it a signing step is looked
+    # at ahead, not matched.
+    ("gpg", re.compile(r"\bgpg2?\b(?=[^\n]*--(?:detach-sign|clearsign|sign)\b)|crazy-max/ghaction-import-gpg")),
+    ("codesign", re.compile(r"\bcodesign\b(?=[^\n]*(?:--sign|-s)\b)")),
     ("signtool", re.compile(r"\bsigntool(?:\.exe)?\s+sign\b")),
     ("jarsigner", re.compile(r"\bjarsigner\b")),
-    ("npm provenance", re.compile(r"\bnpm\s+publish\b[^\n]*--provenance\b")),
+    ("npm provenance", re.compile(r"\bnpm\s+publish\b(?=[^\n]*--provenance\b)")),
     ("notation", re.compile(r"\bnotation\s+sign\b")),
-    ("git signing", re.compile(r"\bgit\b[^\n]*\scommit\b[^\n]*\s(?:-S|--gpg-sign)|"
-                               r"\bgit\b[^\n]*\stag\b[^\n]*\s(?:-[sS]|--sign|--local-user)\b|"
+    ("git signing", re.compile(r"\bgit\b(?=[^\n]*\scommit\b[^\n]*\s(?:-S|--gpg-sign))|"
+                               r"\bgit\b(?=[^\n]*\stag\b[^\n]*\s(?:-[sS]|--sign|--local-user)\b)|"
                                r"\b(?:commit|tag)\.gpg[Ss]ign\b|\bgpg\.format\b|\buser\.signingkey\b")),
 ]
 # A git config kept in the repository.
@@ -49,8 +52,13 @@ def scan_text(rel, text, ssh_server=False):
     out = []
     if CI_FILES.search(rel):
         for tool, rx in _CI:
+            seen = set()  # one entry per tool and line, however many times the tool is named on it
             for m in rx.finditer(text):
-                out.append({"tool": tool, "file": rel, "line": _line(text, m.start()),
+                line = _line(text, m.start())
+                if (line, m.group(0)) in seen:
+                    continue
+                seen.add((line, m.group(0)))
+                out.append({"tool": tool, "file": rel, "line": line,
                             "evidence": m.group(0).strip()[:80], "note": NOTE})
     if RELEASE_FILES.search(rel):
         for tool, rx in _RELEASE:

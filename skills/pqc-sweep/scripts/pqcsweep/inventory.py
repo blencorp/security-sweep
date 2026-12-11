@@ -224,6 +224,8 @@ def _dependencies(repo, files, exclude=()):
             target = os.path.normpath(os.path.join(os.path.dirname(lk["path"]), inc)).replace(os.sep, "/")
             if target.startswith("../") or os.path.isabs(inc) or target not in own:
                 problems.append("%s: includes %s, which is not a file of this project" % (lk["path"], inc))
+            elif excluded(target, exclude):
+                continue  # skipped at the user's request, like a lockfile matching --exclude
             elif target not in listed:
                 queue.append({"path": target, "manager": "pip", "manifest": None})
         if unpinned:

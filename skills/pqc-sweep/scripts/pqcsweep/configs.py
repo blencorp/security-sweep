@@ -524,7 +524,7 @@ def scan_terraform(text):
                 out.extend(hits)
             else:
                 unresolved.append((line, lit))
-        else:
+        elif ref.strip().rstrip(",") != "null":
             deferred.append((line, ev, fam, ref.strip().rstrip(",")))
     for m in _TF_KMS.finditer(text):
         a, u = _kms_algo(m.group(2))

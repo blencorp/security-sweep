@@ -41,11 +41,13 @@ class _At:
 
 
 def documents(text):
-    """-> [(offset, document)] for each YAML document in a file."""
+    """-> [(offset, document)] for each YAML document in a file. text uses
+    "\\n" line ends (scan() converts CRLF), and a document's offset is where
+    its first line starts, so a line number points into the document."""
     out, pos = [], 0
     for m in _DOC_SPLIT.finditer(text):
         out.append((pos, text[pos:m.start()]))
-        pos = m.end()
+        pos = min(m.end() + 1, len(text))
     out.append((pos, text[pos:]))
     return [(o, d) for o, d in out if d.strip()]
 
@@ -57,7 +59,7 @@ def _top(doc, key):
 
 def _field(doc, key):
     """-> (value, offset) of the first `key: value` at any depth, not commented."""
-    for m in re.finditer(r"^[ \t]*-?[ \t]*%s[ \t]*:[ \t]*['\"]?([^'\"\n#]*?)['\"]?[ \t]*(?:#.*)?$" % re.escape(key), doc, re.M):
+    for m in re.finditer(r"^[ \t]*-?[ \t]*['\"]?%s['\"]?[ \t]*:[ \t]*['\"]?([^'\"\n#]*?)['\"]?[ \t]*(?:#.*)?$" % re.escape(key), doc, re.M):
         if m.group(1).strip():
             return m.group(1).strip(), m.start()
     return None, None
@@ -73,6 +75,8 @@ def _list(doc, key):
         return names, m.start(), m.group(0).strip()
     names, ev = [], [m.group(0).strip()]
     for line in doc[m.end():].split("\n")[1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue  # a comment or blank line between items does not end the list
         item = re.match(r"^[ \t]*-[ \t]*['\"]?([^'\"\s#]+)", line)
         if not item:
             break
@@ -94,8 +98,8 @@ def _version_rank(value):
 
 def _versions(pid, doc, off, text, lo_key, hi_key):
     lo, lo_at = _field(doc, lo_key)
-    if lo is None:
-        return []
+    if lo is None or lo.lower() in ("auto", "tls_auto"):
+        return []  # not set, or the controller's own default (Envoy's TLS_AUTO, Envoy Gateway's Auto): not in the repository
     hi, _ = _field(doc, hi_key)
     line = configs._line(text, off + lo_at)
     ev = "%s: %s" % (lo_key, lo)
@@ -121,6 +125,7 @@ def scan(text):
       {"controllers": set(), "frontendconfigs": {name: sslPolicy}, "classes": {name: controller}}"""
     hits, objects = [], []
     settings = {"controllers": set(), "frontendconfigs": {}, "classes": {}}
+    text = text.replace("\r\n", "\n")  # a CRLF file: '---' and block lists must still be seen; line numbers are unchanged
     for off, doc in documents(text):
         kind, api = _top(doc, "kind") or "", _top(doc, "apiVersion") or ""
         for m in _ALB_POLICY.finditer(doc):
@@ -128,9 +133,10 @@ def scan(text):
             got = configs.policy_hits(m.group(2), line, ev, "aws-elb")
             hits.extend(got or [("tls-policy", line, "unrecognized:" + m.group(2), "protocol", ev, m.group(2))])
         if kind == "TLSOption" and "traefik" in api:
-            hits += _versions("traefik-tls-version", doc, off, text, "minVersion", "maxVersion")
-            hits += _curves("traefik-curves", doc, off, text, "curvePreferences", _GO_CURVES)
-            settings["controllers"].add("traefik")
+            got = _versions("traefik-tls-version", doc, off, text, "minVersion", "maxVersion")
+            hits += got + _curves("traefik-curves", doc, off, text, "curvePreferences", _GO_CURVES)
+            if got:
+                settings["controllers"].add("traefik")
         elif kind == "ClientTrafficPolicy" and "envoyproxy" in api:
             got = _versions("envoy-gw-tls-version", doc, off, text, "minVersion", "maxVersion")
             hits += got + _curves("envoy-gw-curves", doc, off, text, "ecdhCurves")
@@ -139,7 +145,8 @@ def scan(text):
         elif kind == "Gateway" and "istio.io" in api and "gateway.networking.k8s.io" not in api:
             got = _versions("envoy-istio-tls-version", doc, off, text, "minProtocolVersion", "maxProtocolVersion")
             hits += got
-            if re.search(r"^\s*tls\s*:", doc, re.M) and re.search(r"^\s*mode\s*:\s*(SIMPLE|MUTUAL)", doc, re.M):
+            if re.search(r"^[ \t]*(?:-[ \t]*)?tls\s*:", doc, re.M) and \
+                    re.search(r"^[ \t]*(?:-[ \t]*)?mode\s*:\s*(SIMPLE|MUTUAL)\b", doc, re.M):
                 objects.append({"line": configs._line(text, off), "kind": "Istio Gateway", "controller": "istio-gateway",
                                 "covered": bool(got)})
         elif kind == "FrontendConfig":
@@ -193,7 +200,7 @@ def uncovered(objects, settings, gcp_policy_names):
                 out.append((o["line"], "Istio Gateway TLS: versions not set here; add " + _NEEDS["istio-gateway"]))
             continue
         ctl = settings["classes"].get(o["class"]) or _guess(o["class"])
-        if ctl == "alb" and o["alb_policy"]:
+        if o["alb_policy"] and ctl in (None, "alb"):
             continue
         if ctl == "gce" or o.get("frontendconfig"):
             pol = settings["frontendconfigs"].get(o.get("frontendconfig") or "")

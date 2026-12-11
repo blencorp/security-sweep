@@ -38,6 +38,8 @@ def _load_scan(repo, out):
 
 def cmd_scan(args):
     repo = _repo(args)
+    if args.strict_incomplete and not args.base:
+        raise ValueError("--strict-incomplete only applies with --base")
     out = state.run_dir(repo, args.out)
     state.check_outside(repo, out)
     result = inventory.run(repo, args.node_cmd, args.php_cmd, args.openssl_cmd, args.exclude, ssh_cmd=args.ssh_cmd,

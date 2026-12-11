@@ -30,10 +30,35 @@ def lang_of(path):
     return None
 
 
+def _fstring_literals(text, a, b):
+    """-> [(start, end)] of the literal text of an f-string body text[a:b],
+    leaving out each {expression} ('{{' is a literal brace)."""
+    segs, start, k, depth = [], a, a, 0
+    while k < b:
+        c = text[k]
+        if depth == 0:
+            if c == "{":
+                if text.startswith("{{", k):
+                    k += 2
+                    continue
+                segs.append((start, k))
+                depth = 1
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                start = k + 1
+        k += 1
+    if depth == 0:
+        segs.append((start, b))
+    return segs
+
+
 def _strip_python(text):
     """Python: blank '#' comments; strings ('', "", triple-quoted, with any
-    r/b/f/u prefix) are inert text. f-string {...} expressions are treated as
-    string text, so a call inside one is not seen."""
+    r/b/f/u prefix) are inert text, except the {...} expressions of an
+    f-string, which are code."""
     out, spans = [], []
     i, n = 0, len(text)
     while i < n:
@@ -61,7 +86,13 @@ def _strip_python(text):
             if j >= n and len(q) == 3:
                 return text, False, []
             end = min(j + len(q) - 1, n - 1) if j < n and text.startswith(q, j) else j
-            spans.append((i + len(q) - 1, end - len(q) + 1))
+            if pm and "f" in pm.group(1).lower():
+                # f-string: only the text between {...} is inert; an expression
+                # in braces is code, and a call in it is seen.
+                for a, b in _fstring_literals(text, i + len(q), end - len(q) + 1):
+                    spans.append((a - 1, b))
+            else:
+                spans.append((i + len(q) - 1, end - len(q) + 1))
             out.append(text[i:end + 1])
             i = end + 1
             continue
