@@ -47,6 +47,7 @@ def main(argv=None):
                    "\"docker run --rm node:22.11.0 node\" (default: node on PATH)")
     s.add_argument("--php-cmd", metavar="CMD", help="command that runs the production PHP (default: php on PATH)")
     s.add_argument("--openssl-cmd", metavar="CMD", help="command that runs the TLS server's openssl (default: openssl on PATH)")
+    s.add_argument("--ssh-cmd", metavar="CMD", help="command that runs ssh from the SSH server's OpenSSH (default: ssh on PATH)")
 
     pl = sub.add_parser("plan", help="what migrating each finding would take")
     common(pl)

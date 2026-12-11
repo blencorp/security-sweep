@@ -75,6 +75,28 @@ Sec. 4.2: "agencies are required to support TLS version 1.3 no later than Januar
 - Sec. 1 summary: "deprecates SHA-1 and the 224-bit hash functions through December 31, 2030, and disallows them thereafter for applying cryptographic protection".
 - Sec. 13 (HMAC): "HMAC generation using SHA-1 or the 224-bit hash functions (i.e., SHA-224, SHA-512/224, or SHA3-224) and keys providing ≥ 112 bits of security strength is deprecated through December 31, 2030, and disallowed thereafter." And: "HMAC verification using SHA-1 or the 224-bit hash functions ... is acceptable through December 31, 2030, and allowed for legacy use thereafter." HMAC generation with SHA-256, SHA-384, SHA-512, SHA-512/256 and SHA3-256/384/512 is acceptable with keys of at least 128 bits of security strength.
 
+## OpenSSH (read 2026-12-11)
+
+[OpenSSH 9.0 release notes](https://www.openssh.org/txt/release-9.0): "use the hybrid Streamlined NTRU Prime + x25519 key exchange method by default ("sntrup761x25519-sha512@openssh.com")."
+
+[OpenSSH 10.0 release notes](https://www.openssh.org/txt/release-10.0): "ssh(1): the hybrid post-quantum algorithm mlkem768x25519-sha256 is now used by default for key agreement." The same release notes: "this removes the "diffie-hellman-group*" and "diffie-hellman-group-exchange-*" methods from the default KEXAlgorithms list."
+
+[OpenSSH, Post-Quantum Cryptography](https://www.openssh.org/pq.html):
+
+> "OpenSSH versions 9.0 and greater support `sntrup761x25519-sha512` and versions 9.9 and greater support `mlkem768x25519-sha256`."
+
+> "OpenSSH has supported post-quantum key agreement to prevent "store now, decrypt later" attacks for several years"
+
+> "The only urgency for signature algorithms is ensuring that all classical signature keys are retired in advance of cryptographically-relevant computers becoming a reality."
+
+> "OpenSSH will add support for post-quantum signature algorithms in the future."
+
+What pqc-sweep takes from these: the SSH key-exchange target (`mlkem768x25519-sha256`, and that both ends need OpenSSH 9.9 or later), the reason SSH signature lists are blocked, and the reason given for the plan's order. `sntrup761x25519-sha512` is classed `not-approved` on IR 8547 alone (ML-KEM is the only approved post-quantum key-establishment scheme, Sec. 4.1.2 and Table 5); OpenSSH's own view that it resists quantum attacks is not a NIST status. Which key exchanges a server's OpenSSH offers comes from running `ssh -Q kex`, never from a version table.
+
+## Plan order
+
+`plan` lists findings by the earliest reference date that applies to their use: TLS 1.3 support by Jan 2, 2030 (IR 8547 Sec. 4.2) and PQC key establishment by Dec 31, 2030 (EO 14412 Sec. 4(b)(1)) first, then PQC signatures by Dec 31, 2031 (EO 14412 Sec. 4(b)(1)), then everything else. Keys whose use is not known yet go in the first tier until it is known. The tiers and their wording are in `rules.json` (`priorities`).
+
 ## FIPS 203, 204, 205 (August 13, 2024)
 
 - [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final): ML-KEM

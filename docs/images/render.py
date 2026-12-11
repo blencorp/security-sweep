@@ -54,6 +54,20 @@ def blocks(text, keep):
     return out
 
 
+def gaps(text, keep):
+    """Like blocks(), joined with "..." wherever blocks were left out."""
+    out, skipped = [], False
+    for b in text.strip().split("\n\n"):
+        if any(b.startswith(k) for k in keep):
+            if skipped:
+                out.append("...")
+            out.append(b)
+            skipped = False
+        else:
+            skipped = True
+    return "\n\n".join(out + (["..."] if skipped else []))
+
+
 def drop_paths(text, tmp):
     # The run directory and absolute temp paths say nothing about the tool; crop those lines.
     return "\n".join(l for l in text.splitlines() if tmp not in l)
@@ -213,9 +227,8 @@ def main():
 
         run([PQC, "scan", "--repo", "."], app, env)
         out = drop_paths(run([PQC, "plan", "--repo", "."], app, env), tmp)
-        keep = blocks(out, ("F4:", "F6:", "F8:"))
-        render("pqc-sweep-plan", "pqc-sweep plan",
-               shot("pqc_sweep.py plan --repo .", "...\n\n" + "\n\n...\n\n".join(keep) + "\n\n..."))
+        keep = gaps(out, ("## 1.", "Traffic recorded", "F5:", "## 2.", "Classical signature", "F4:", "## 3.", "Symmetric", "F8:"))
+        render("pqc-sweep-plan", "pqc-sweep plan", shot("pqc_sweep.py plan --repo .", keep))
 
         run([PQC, "plan", "--repo", ".", "--fix", "F8", "--approve", "migration"], app, env)
         path = os.path.join(app, "src", "tokens.js")

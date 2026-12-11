@@ -212,3 +212,36 @@ def group_algo(name):
     if re.match(r"^(x25519|x448|prime256v1|secp\d+[rk]1|p-?\d+|brainpool\w*)$", n):
         return "ECDH"
     return None
+
+
+# ------------------------------------------------------------------ OpenSSH
+
+def ssh_kex_algo(name):
+    """OpenSSH KexAlgorithms name -> rule; '' for names that are protocol
+    markers, not key exchanges; None if not recognised."""
+    n = name.strip().lower().rstrip("*")
+    if n.startswith(("ext-info-", "kex-strict-")):
+        return ""
+    if n.startswith("mlkem"):
+        return "HYBRID-KEM" if re.search(r"x25519|nistp", n) else "ML-KEM"
+    if n.startswith("sntrup761x25519-sha512"):
+        return "SNTRUP761-HYBRID"
+    if n.startswith(("curve25519-sha256", "curve448-sha512", "ecdh-sha2-nistp")):
+        return "ECDH"
+    if n.startswith("diffie-hellman-group"):
+        return "DH"
+    return None
+
+
+def ssh_sig_algo(name):
+    """OpenSSH host key / public key algorithm name -> rule, or None."""
+    n = name.strip().lower().rstrip("*")
+    if n.startswith(("ssh-ed25519", "sk-ssh-ed25519", "ssh-ed448")):
+        return "EdDSA"
+    if n.startswith(("ecdsa-sha2-nistp", "sk-ecdsa-sha2-nistp")):
+        return "ECDSA"
+    if n.startswith(("rsa-sha2-256", "rsa-sha2-512", "ssh-rsa")):
+        return "RSA"
+    if n.startswith("ssh-dss"):
+        return "DSA"
+    return None

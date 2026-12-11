@@ -23,7 +23,7 @@ if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 
 import pqc_sweep  # noqa: E402
-from pqcsweep import keys, patterns, rules, runtimes  # noqa: E402
+from pqcsweep import configs, keys, patterns, rules, runtimes  # noqa: E402
 
 PROBE_NODE22_NO_PQC = {
     "node": {"runtime": "node", "version": "22.11.0", "openssl": "3.0.15", "local": True, "command": "node",
@@ -1245,6 +1245,164 @@ class SharedCodeTest(unittest.TestCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0)
         self.assertIn(b"pqc-sweep", r.stdout)
+
+
+
+PROBE_SSH_MLKEM = dict(PROBE_NODE22_NO_PQC, ssh={"runtime": "ssh", "version": "OpenSSH_10.0p2", "local": False,
+                                                  "command": "ssh-on-server ssh", "caps": {"ssh-mlkem": True}})
+
+
+class SshConfigTest(unittest.TestCase):
+    def _project(self, files, probe=PROBE_NODE22_NO_PQC):
+        e = Env("decoy", probe)
+        self.addCleanup(e.close)
+        for d in ("src", "lib"):
+            shutil.rmtree(os.path.join(e.repo, d))
+        for rel, text in files.items():
+            os.makedirs(os.path.dirname(os.path.join(e.repo, rel)) or e.repo, exist_ok=True)
+            with open(os.path.join(e.repo, rel), "w") as f:
+                f.write(text)
+        return e
+
+    def _found(self, text):
+        return [(h[0], h[2]) for h in configs.scan_ssh(text)]
+
+    def test_which_files_are_ssh_config(self):
+        for rel in ("etc/ssh/sshd_config", "ssh_config", "etc/ssh/sshd_config.d/50-pq.conf", "home/.ssh/config"):
+            self.assertTrue(configs.is_ssh_config(rel), rel)
+        for rel in ("config", "app/config", "nginx/site.conf", "sshd_config.d"):
+            self.assertFalse(configs.is_ssh_config(rel), rel)
+
+    def test_first_entry_of_a_plain_list_decides(self):
+        self.assertEqual(self._found("KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n"),
+                         [("ssh-kex", "HYBRID-KEM")])
+        self.assertEqual(self._found("kexalgorithms=curve25519-sha256,mlkem768x25519-sha256\n"), [("ssh-kex", "ECDH")])
+        self.assertEqual(self._found("KexAlgorithms ^mlkem768x25519-sha256\n"), [("ssh-kex", "HYBRID-KEM")])
+
+    def test_ntru_prime_hybrid_is_not_nist_approved(self):
+        self.assertEqual(self._found("KexAlgorithms sntrup761x25519-sha512@openssh.com\n"),
+                         [("ssh-kex", "SNTRUP761-HYBRID")])
+        self.assertEqual(rules.algo("SNTRUP761-HYBRID")["class"], "not-approved")
+
+    def test_append_and_remove_are_not_read_as_the_whole_list(self):
+        self.assertEqual(self._found("KexAlgorithms +diffie-hellman-group14-sha256\n"), [("ssh-kex-added", "DH")])
+        self.assertEqual(self._found("KexAlgorithms -diffie-hellman-group14-sha256\n"), [])
+        self.assertEqual(self._found("KexAlgorithms -mlkem768x25519-sha256\n"),
+                         [("ssh-kex-removed", "SSH-PQ-KEX-REMOVED")])
+
+    def test_signature_lists(self):
+        self.assertEqual(self._found("HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512\n"),
+                         [("ssh-sig", "EdDSA")])
+        self.assertEqual(self._found("PubkeyAcceptedKeyTypes ssh-dss\n"), [("ssh-sig", "DSA")])
+
+    def test_unknown_names_are_reported_not_dropped(self):
+        self.assertIn(("ssh-kex", "unrecognized:gss-gex-sha1-"), self._found("KexAlgorithms gss-gex-sha1-,curve25519-sha256\n"))
+        self.assertEqual(self._found("KexAlgorithms ext-info-c,curve25519-sha256\n"), [("ssh-kex", "ECDH")])
+
+    def test_comments_and_other_files_are_ignored(self):
+        self.assertEqual(self._found("# KexAlgorithms curve25519-sha256\nPort 22\n"), [])
+        e = self._project({"notes/config": "KexAlgorithms curve25519-sha256\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertEqual(_by(scan["findings"], "ECDH"), [])
+
+    def test_scan_is_searchable_by_openssh_name(self):
+        e = self._project({"etc/ssh/sshd_config": "KexAlgorithms sntrup761x25519-sha512,curve25519-sha256\n"})
+        _, scan = e.json("scan", "--repo", e.repo, "--algorithm", "sntrup761x25519-sha512")
+        self.assertEqual([f["algorithm"] for f in scan["findings"]], ["SNTRUP761-HYBRID"])
+        self.assertEqual(scan["filter_unknown"], [])
+        _, scan = e.json("scan", "--repo", e.repo, "--algorithm", "mlkem768x25519-sha256")
+        self.assertEqual(scan["findings"] + scan["inventory"], [])
+        self.assertEqual(scan["filter_unknown"], [])
+
+    def test_kex_needs_a_probe_of_the_servers_openssh(self):
+        e = self._project({"etc/ssh/sshd_config": "KexAlgorithms curve25519-sha256\n"})
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual(plans[0]["status"], "blocked")
+        self.assertIn("--ssh-cmd", plans[0]["why"])
+
+    def test_kex_migration_loop(self):
+        e = self._project({"etc/ssh/sshd_config": "Port 22\nKexAlgorithms curve25519-sha256\n"}, PROBE_SSH_MLKEM)
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = _by(scan["findings"], "ECDH")[0]["id"]
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual(plans[0]["status"], "needs your approval")
+        self.assertIn("mlkem768x25519-sha256 first", plans[0]["target"])
+        code, _ = e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration")
+        self.assertEqual(code, 0)
+        e.edit("etc/ssh/sshd_config", "KexAlgorithms curve25519-sha256", "KexAlgorithms mlkem768x25519-sha256,curve25519-sha256")
+        code, out = e.run("check", fid, "--repo", e.repo, "--tests", "pass")
+        self.assertEqual(code, 0, out)
+        self.assertIn("migrated", out)
+
+    def test_dropping_the_line_is_not_a_migration(self):
+        e = self._project({"etc/ssh/sshd_config": "Port 22\nKexAlgorithms curve25519-sha256\n"}, PROBE_SSH_MLKEM)
+        _, scan = e.json("scan", "--repo", e.repo)
+        fid = scan["findings"][0]["id"]
+        e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration")
+        e.edit("etc/ssh/sshd_config", "KexAlgorithms curve25519-sha256\n", "")
+        code, out = e.run("check", fid, "--repo", e.repo)
+        self.assertNotEqual(code, 0)
+        self.assertIn("planned target does not appear", out)
+
+    def test_signatures_and_appended_algorithms_are_blocked_with_the_reason(self):
+        e = self._project({"etc/ssh/sshd_config": "HostKeyAlgorithms ssh-ed25519\nKexAlgorithms +diffie-hellman-group14-sha256\n"},
+                          PROBE_SSH_MLKEM)
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        by = {p["algorithm"]: p for p in plans}
+        self.assertEqual(by["EdDSA"]["status"], "blocked")
+        self.assertIn("no post-quantum signature algorithm", by["EdDSA"]["why"])
+        self.assertNotIn("target", by["EdDSA"])
+        self.assertEqual(by["DH"]["status"], "blocked")
+        self.assertIn("default stays preferred", by["DH"]["why"])
+
+    def test_local_ssh_does_not_speak_for_the_server(self):
+        probe = json.loads(json.dumps(PROBE_SSH_MLKEM))
+        probe["ssh"]["local"] = True
+        e = self._project({"etc/ssh/sshd_config": "KexAlgorithms curve25519-sha256\n"}, probe)
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual(plans[0]["readiness"]["state"], "unknown")
+
+
+class PlanPriorityTest(unittest.TestCase):
+    def test_key_establishment_then_signatures_then_the_rest(self):
+        e = Env("app")
+        self.addCleanup(e.close)
+        _, scan = e.json("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        self.assertEqual(sorted(p["id"] for p in plans), sorted(f["id"] for f in scan["findings"]))
+        tiers = [p["priority"] for p in plans]
+        self.assertEqual(tiers, sorted(tiers))
+        usage = {p["usage"]: p["priority"] for p in plans}
+        self.assertEqual((usage["key-establishment"], usage["protocol"], usage["undetermined"]), (1, 1, 1))
+        self.assertEqual(usage["signature"], 2)
+        self.assertEqual((usage["hash"], usage["encryption"]), (3, 3))
+        for t in (1, 2, 3):
+            ids = [int(p["id"][1:]) for p in plans if p["priority"] == t]
+            self.assertEqual(ids, sorted(ids), "scan order (and IDs) kept within a tier")
+
+    def test_markdown_has_one_heading_per_tier_in_order(self):
+        e = Env("app")
+        self.addCleanup(e.close)
+        e.run("scan", "--repo", e.repo)
+        _, out = e.run("plan", "--repo", e.repo)
+        heads = [l for l in out.splitlines() if l.startswith("## ")]
+        self.assertEqual(heads, ["## 1. Key establishment and TLS versions first", "## 2. Signatures next",
+                                 "## 3. Hashes, MACs and ciphers"])
+        self.assertIn("EO 14412", out)
+
+    def test_single_fix_has_no_heading(self):
+        e = Env("app")
+        self.addCleanup(e.close)
+        _, scan = e.json("scan", "--repo", e.repo)
+        _, out = e.run("plan", "--repo", e.repo, "--fix", _by(scan["findings"], "SHA-1")[0]["id"])
+        self.assertNotIn("## ", out)
+
+    def test_every_priority_cites_what_it_quotes(self):
+        for t in rules.load()["priorities"]:
+            self.assertTrue(t["title"] and t["why"])
 
 
 if __name__ == "__main__":

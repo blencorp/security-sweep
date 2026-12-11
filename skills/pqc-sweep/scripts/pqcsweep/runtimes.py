@@ -1,7 +1,7 @@
 """Which runtime the project declares, and what a runtime can actually do.
 
 Capabilities are never looked up from a table of versions: they are probed by
-running the runtime (`node -e`, `php -r`, `openssl list`). A probe of the
+running the runtime (`node -e`, `php -r`, `openssl list`, `ssh -Q kex`). A probe of the
 local machine only says something about production when the local version
 matches the declared one, so every verdict carries that match level. To
 probe the runtime production uses, pass a command such as
@@ -152,7 +152,23 @@ def probe_openssl(cmd):
                      "tls-hybrid": "X25519MLKEM768" in kem}}
 
 
-def probe(node_cmd=None, php_cmd=None, openssl_cmd=None):
+def probe_ssh(cmd):
+    """OpenSSH prints its version on stderr (`ssh -V`) and lists the key
+    exchanges it was built with (`ssh -Q kex`)."""
+    try:
+        r = subprocess.run(cmd + ["-V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"runtime": "ssh", "error": str(e), "command": " ".join(cmd)}
+    ver = (r.stderr or r.stdout).decode("utf-8", "replace").strip().splitlines()
+    kex, err = _run(cmd + ["-Q", "kex"], 30)
+    if err:
+        return {"runtime": "ssh", "error": err, "command": " ".join(cmd)}
+    names = kex.split()
+    return {"runtime": "ssh", "version": ver[0] if ver else None, "command": " ".join(cmd),
+            "caps": {"ssh-mlkem": "mlkem768x25519-sha256" in names}}
+
+
+def probe(node_cmd=None, php_cmd=None, openssl_cmd=None, ssh_cmd=None):
     """-> {"node": result|None, "php": ..., "openssl": ...}. A result is None
     when the runtime is not available to probe."""
     fake = os.environ.get("PQC_SWEEP_PROBE")
@@ -178,6 +194,14 @@ def probe(node_cmd=None, php_cmd=None, openssl_cmd=None):
         res["openssl"]["local"] = True
     else:
         res["openssl"] = None
+    if ssh_cmd:
+        res["ssh"] = probe_ssh(shlex.split(ssh_cmd))
+        res["ssh"]["local"] = False
+    elif shutil.which("ssh"):
+        res["ssh"] = probe_ssh(["ssh"])
+        res["ssh"]["local"] = True
+    else:
+        res["ssh"] = None
     return res
 
 

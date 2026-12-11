@@ -1,6 +1,6 @@
 ---
 name: pqc-sweep
-description: Inventory the cryptography a codebase uses (quantum-vulnerable RSA, ECDSA, EdDSA, ECDH and DH, plus SHA-1, MD5, 3DES, ECB and TLS below 1.3) in JavaScript/TypeScript and PHP code, web server TLS config, certificates and keys, then migrate the uses the user chooses one approved change at a time. Use when asked about post-quantum (PQC) readiness or migration, a cryptographic inventory or CBOM, EO 14412, NIST IR 8547, a cryptography advisory, or "where do we use RSA / SHA-1 / X". Not for CVEs in dependencies (use security-sweep).
+description: Inventory the cryptography a codebase uses (quantum-vulnerable RSA, ECDSA, EdDSA, ECDH and DH, plus SHA-1, MD5, 3DES, ECB and TLS below 1.3) in JavaScript/TypeScript and PHP code, web server TLS and OpenSSH config, certificates and keys, then migrate the uses the user chooses one approved change at a time. Use when asked about post-quantum (PQC) readiness or migration, a cryptographic inventory or CBOM, EO 14412, NIST IR 8547, a cryptography advisory, or "where do we use RSA / SHA-1 / X". Not for CVEs in dependencies (use security-sweep).
 ---
 
 # pqc-sweep
@@ -32,10 +32,10 @@ Find every place the project uses cryptography, say what NIST says about each, a
 
 1. **Find.** `SWEEP scan --repo <repo>` (add `--exclude '<glob>'` only for paths the user says are not theirs, such as vendored or test fixtures; they are listed under Not covered). Show the status line, the findings table, What NIST says, Reference dates and Not covered. Exit code 2 means INCOMPLETE: name what was not scanned or classified.
    - The federal dates bind federal high value assets and high impact systems. Present them as reference dates unless the user says they apply.
-   - If the project declares a runtime version that differs from the local one, ask how production runs it and scan again with `--node-cmd`, `--php-cmd` or `--openssl-cmd` (for example `--node-cmd "docker run --rm node:22.11.0 node"`).
-2. **Plan.** `SWEEP plan --repo <repo>`. Show each finding with its status, target and compatibility note. For *blocked*, relay what would need to change. For RSA or EC keys whose use is undetermined, ask what the key is for. Then **stop and ask which findings to migrate.**
+   - If the project declares a runtime version that differs from the local one, ask how production runs it and scan again with `--node-cmd`, `--php-cmd`, `--openssl-cmd` or `--ssh-cmd` (for example `--node-cmd "docker run --rm node:22.11.0 node"`). Web server and SSH config targets need `--openssl-cmd` / `--ssh-cmd` pointing at the server's own OpenSSL or OpenSSH.
+2. **Plan.** `SWEEP plan --repo <repo>`. It lists findings in priority order: key establishment and TLS versions, then signatures, then hashes, MACs and ciphers, each tier with its reason. Keep that order and show each finding with its status, target and compatibility note. For *blocked*, relay what would need to change. For RSA or EC keys whose use is undetermined, ask what the key is for. Then **stop and ask which findings to migrate.**
 3. **Baseline.** Before the first change, run the project's tests once and write down which already fail. No test command: say so; never invent one.
-4. **For each chosen finding, in order:**
+4. **For each chosen finding, in the plan's order:**
    1. `SWEEP plan --repo <repo> --fix <ID>` (add `--usage signature|key-establishment` if the user told you). Show the compatibility note and the files it may change. Ask for approval if the user has not approved this exact finding.
    2. `SWEEP plan --repo <repo> --fix <ID> --approve migration` (add `--allow-file <path>` only for a file the user approved, such as a test asserting the old output). It prints the prompt.
    3. Make exactly the change the prompt describes, in the listed files only.

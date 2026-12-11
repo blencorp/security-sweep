@@ -1,7 +1,7 @@
 """pqc-sweep scan: inventory the cryptography a project uses.
 
 Sources: JavaScript/TypeScript and PHP code, web server TLS configuration,
-PEM/SSH key and certificate files, and cryptography libraries in lockfiles. Every
+OpenSSH configuration, PEM/SSH key and certificate files, and cryptography libraries in lockfiles. Every
 recognised primitive is recorded, approved ones included, so that when a new
 weakness is disclosed the team can ask "where do we use X". The result is
 INCOMPLETE when something could not be classified or was not scanned."""
@@ -176,7 +176,7 @@ def excluded(rel, patterns_):
     return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p.rstrip("/") + "/*") for p in patterns_)
 
 
-def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
+def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd=None):
     all_files = snapshot.project_files(repo)
     files = [f for f in all_files if not excluded(f, exclude)]
     n_excluded = len(all_files) - len(files)
@@ -187,7 +187,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
         path = os.path.join(repo, rel)
         low = rel.lower()
         if os.path.islink(path):
-            if patterns.lang_of(rel) or configs.is_config(rel) or low.endswith((".pem", ".crt", ".cer", ".key", ".pub")):
+            if patterns.lang_of(rel) or configs.is_config(rel) or configs.is_ssh_config(rel) or low.endswith((".pem", ".crt", ".cer", ".key", ".pub")):
                 skipped.append({"path": rel, "reason": "symlink, not followed"})
             continue
         if not os.path.isfile(path):
@@ -205,13 +205,14 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
         lang = patterns.lang_of(rel)
         is_conf = configs.is_config(rel)
         is_caddy = os.path.basename(low) == "caddyfile"
+        is_ssh = configs.is_ssh_config(rel)
         might_key = ext in (".pem", ".crt", ".cer", ".key", ".pub", ".cert", ".csr") or lang or is_conf or \
             os.path.basename(low) in ("authorized_keys", "authorized_keys2")
-        if not (lang or is_conf or is_caddy or might_key or ext in ("", ".txt", ".env", ".yml", ".yaml", ".json")):
+        if not (lang or is_conf or is_caddy or is_ssh or might_key or ext in ("", ".txt", ".env", ".yml", ".yaml", ".json")):
             continue
         text, err = _read(path)
         if text is None:
-            if lang or is_conf or is_caddy or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
+            if lang or is_conf or is_caddy or is_ssh or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
                 skipped.append({"path": rel, "reason": "binary content, not scanned" if err == "binary" else err})
             continue
         if lang:
@@ -226,6 +227,10 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
             hits = configs.scan_caddy(text) if is_caddy else configs.scan_text(text)
             for pid, line, algo, usage, ev, tok in hits:
                 findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+        if is_ssh:
+            scanned["config"] += 0 if (is_conf or is_caddy) else 1
+            for pid, line, algo, usage, ev, tok in configs.scan_ssh(text):
+                findings.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok))
         if "-----BEGIN " in text or ext == ".pub" or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             items = keys.scan_text(text)
             if items:
@@ -234,7 +239,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
 
     deps, dep_problems = _dependencies(repo, files, exclude)
     decl = runtimes.declared(repo, files)
-    probes = runtimes.probe(node_cmd, php_cmd, openssl_cmd)
+    probes = runtimes.probe(node_cmd, php_cmd, openssl_cmd, ssh_cmd)
 
     dynamic = [f for f in findings if f["algorithm"] == "dynamic"]
     if dynamic:
@@ -301,6 +306,9 @@ def rescan_files(repo, rels, with_warnings=False):
         if os.path.basename(rel.lower()) == "caddyfile":
             for pid, line, algo, usage, ev, tok in configs.scan_caddy(text):
                 out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+        if configs.is_ssh_config(rel):
+            for pid, line, algo, usage, ev, tok in configs.scan_ssh(text):
+                out.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok))
         low = rel.lower()
         if "-----BEGIN " in text or low.endswith(".pub") or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             out.extend(_key_findings(rel, keys.scan_text(text)))
@@ -325,7 +333,7 @@ def _canonical(term):
     if up == "HMAC":  # every HMAC rule, so a new one can never be missed
         out |= {a for a in rules.load()["algorithms"] if a.startswith("HMAC-")}
     out |= {a for a in rules.load()["algorithms"] if a.upper() == up}
-    for fn in (rules.hash_algo, rules.cipher_algo, rules.group_algo):
+    for fn in (rules.hash_algo, rules.cipher_algo, rules.group_algo, rules.ssh_kex_algo, rules.ssh_sig_algo):
         a = fn(term)
         if a:
             out.add(a)

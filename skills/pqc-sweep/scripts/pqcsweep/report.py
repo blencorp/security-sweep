@@ -110,7 +110,13 @@ def scan_markdown(scan):
 
 def plan_markdown(plans):
     out = []
+    tiers = rules.load()["priorities"]
+    tier = None
     for p in plans:
+        if p.get("priority") and p["priority"] != tier and len(plans) > 1:
+            tier = p["priority"]
+            t = tiers[tier - 1]
+            out += ["## %d. %s" % (tier, t["title"]), "", t["why"], ""]
         out.append("%s: %s (%s) at %s:%d [%s]" % (p["id"], p["algorithm"], p["usage"], p["file"], p["line"], p["status"]))
         out.append("  Matched:       %s" % p["evidence"])
         if p.get("target"):

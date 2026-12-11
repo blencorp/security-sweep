@@ -92,6 +92,8 @@ def fix_dir(run_dir, finding):
 def _runtime_for(f):
     if f["source"] == "config":
         return "openssl"
+    if f["source"] == "ssh-config":
+        return "ssh"
     if f["pattern"] == "webcrypto":
         return "browser"
     return {"js": "node", "php": "php"}.get(f["source"])
@@ -102,12 +104,15 @@ def _readiness(rt, cap, decl, probes):
         return {"state": "available", "detail": "no new runtime capability needed"}
     if rt == "browser":
         return {"state": "unknown", "detail": "WebCrypto support depends on the browsers you support; not probed"}
-    if rt == "openssl":
-        pr = (probes or {}).get("openssl")
+    if rt in ("openssl", "ssh"):
+        # The local openssl or ssh says nothing about the server's, so only a
+        # command the user gave for the server counts.
+        pr = (probes or {}).get(rt)
         if not pr or pr.get("error") or pr.get("local", True):
+            what = {"openssl": ("the web server's TLS library", "openssl-cmd", "runs the server's openssl"),
+                    "ssh": ("the SSH server's OpenSSH", "ssh-cmd", "runs ssh from the server's OpenSSH")}[rt]
             return {"state": "unknown",
-                    "detail": "the web server's TLS library was not probed; scan again with --openssl-cmd \"<command that "
-                              "runs the server's openssl>\""}
+                    "detail": "%s was not probed; scan again with --%s \"<command that %s>\"" % what}
         has = bool((pr.get("caps") or {}).get(cap))
         return {"state": "available" if has else "missing",
                 "detail": "%s %s in %s (probed with: %s)" % (cap, "works" if has else "is not available", pr.get("version"), pr["command"])}
@@ -150,7 +155,13 @@ def plan_one(f, scan, usage=None):
             p["why"] = ("%s can sign or establish keys; the code here does not say which. Find out, then re-plan with "
                         "--usage signature or --usage key-establishment." % f["algorithm"])
         return p
-    mig = rules.load()["migrations"].get(usage)
+    if f["source"] == "ssh-config":
+        blocked = _ssh_blocked(f, usage)
+        if blocked:
+            p["status"] = "blocked"
+            p["why"] = blocked
+            return p
+    mig = rules.load()["migrations"].get("ssh-key-establishment" if f["source"] == "ssh-config" else usage)
     if not mig:
         p["status"] = "blocked"
         p["why"] = "No migration rule for usage '%s'." % usage
@@ -164,6 +175,9 @@ def plan_one(f, scan, usage=None):
     cap = mig["runtime_needs"][0] if mig["runtime_needs"] else None
     if usage == "protocol" and f.get("note", "").startswith("TLS 1.3 is already enabled"):
         p["target"] = "optional: allow only TLS 1.3 (TLS 1.3 is already supported)"
+    if f["pattern"] == "ssh-kex-removed":
+        p["target"] = ("keep mlkem768x25519-sha256 available: stop removing it (for example, '^mlkem768x25519-sha256' "
+                       "puts it first instead)")
     if usage == "key-establishment" and f["source"] == "config":
         cap = "tls-hybrid"
         p["target"] = "a hybrid ML-KEM group such as X25519MLKEM768, listed first, keeping a classical group as fallback"
@@ -180,8 +194,35 @@ def plan_one(f, scan, usage=None):
     return p
 
 
+def _ssh_blocked(f, usage):
+    if usage == "signature":
+        return ("OpenSSH has no post-quantum signature algorithm yet (\"OpenSSH will add support for post-quantum "
+                "signature algorithms in the future\", OpenSSH post-quantum page). Host and user keys are replaced "
+                "through your key management once it does; pqc-sweep never creates or reads keys.")
+    if f["pattern"] == "ssh-kex-added":
+        return ("'+' adds %s to the default list of the OpenSSH version in use, so that version's default stays "
+                "preferred and the repository does not show what it is. Removing the added algorithm is a decision "
+                "about the peers that need it; check which do first." % f["algorithm"])
+    return None
+
+
+def priority(p):
+    """1-based tier from rules.json 'priorities'; the last tier takes every
+    usage the others do not name."""
+    tiers = rules.load()["priorities"]
+    for i, t in enumerate(tiers, 1):
+        if p["usage"] in t["usages"]:
+            return i
+    return len(tiers)
+
+
 def plan_all(scan):
-    return [plan_one(f, scan) for f in scan["findings"]]
+    """Plans in priority order (key establishment, then signatures, then the
+    rest), keeping the scan's order, and so its IDs, within a tier."""
+    plans = [plan_one(f, scan) for f in scan["findings"]]
+    for p in plans:
+        p["priority"] = priority(p)
+    return sorted(plans, key=lambda p: p["priority"])
 
 
 def find(scan, fid):

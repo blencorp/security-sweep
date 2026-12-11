@@ -1,4 +1,5 @@
-"""TLS settings in web server configuration: nginx, Apache httpd, Caddy."""
+"""TLS settings in web server configuration (nginx, Apache httpd, Caddy), and
+key exchange and signature algorithm lists in OpenSSH configuration."""
 
 import os
 import re
@@ -92,4 +93,75 @@ def scan_caddy(text):
         a = _groups(m.group(1), r"\s+")
         if a:
             out.append(("caddy-curves", _line(text, m.start()), a, "key-establishment", m.group(0).strip()[:80], m.group(1).strip()))
+    return out
+
+
+# ------------------------------------------------------------------ OpenSSH
+
+SSH_BASENAMES = ("sshd_config", "ssh_config")
+
+
+def is_ssh_config(path):
+    """sshd_config, ssh_config, a file in sshd_config.d/ or ssh_config.d/, and
+    a user's ~/.ssh/config kept in the repository as .ssh/config."""
+    p = path.lower().replace("\\", "/")
+    parts = p.split("/")
+    base = parts[-1]
+    if base in SSH_BASENAMES or base.startswith(("sshd_config.", "ssh_config.")) and not base.endswith(".d"):
+        return True
+    if len(parts) > 1 and parts[-2] in ("sshd_config.d", "ssh_config.d"):
+        return True
+    return base == "config" and len(parts) > 1 and parts[-2] == ".ssh"
+
+
+# Keyword, then whitespace and/or one '=', then the comma-separated list.
+_SSH_LIST = re.compile(r"^[ \t]*(KexAlgorithms|HostKeyAlgorithms|PubkeyAcceptedAlgorithms|PubkeyAcceptedKeyTypes|"
+                       r"CASignatureAlgorithms|HostbasedAcceptedAlgorithms|HostbasedAcceptedKeyTypes)"
+                       r"(?:[ \t]*=[ \t]*|[ \t]+)(\"[^\"\n]*\"|[^\s#]+)", re.M | re.I)
+
+
+def _ssh_names(spec):
+    return [x for x in spec.strip('"').split(",") if x]
+
+
+def _pq_kex(algo):
+    return algo in ("HYBRID-KEM", "ML-KEM", "SNTRUP761-HYBRID")
+
+
+def scan_ssh(text):
+    """-> [(pattern_id, line, algo, usage, evidence, token)]
+
+    A plain list (or one starting with '^', which puts it first) is in order of
+    preference, so its first entry decides, as for TLS groups. '+' appends to
+    the OpenSSH version's default list, so the default stays preferred and the
+    finding is for what was added. '-' removes from the default: it is a
+    finding only when it removes a post-quantum key exchange. An unknown name
+    is reported as unrecognised, never dropped."""
+    out = []
+    for m in _SSH_LIST.finditer(text):
+        kw = m.group(1).lower()
+        spec = m.group(2).strip('"')
+        line = _line(text, m.start())
+        ev = m.group(0).strip()[:80]
+        kex = kw == "kexalgorithms"
+        mode = spec[0] if spec[:1] in "+-^" else ""
+        names = _ssh_names(spec[1:] if mode else spec)
+        fn = rules.ssh_kex_algo if kex else rules.ssh_sig_algo
+        pid = "ssh-kex" if kex else "ssh-sig"
+        usage = "key-establishment" if kex else "signature"
+        known, unknown = [], []
+        for n in names:
+            a = fn(n)
+            if a is None:
+                unknown.append(n)
+            elif a:
+                known.append(a)
+        for n in unknown:
+            out.append((pid, line, "unrecognized:" + n, usage, ev, n))
+        if mode == "-":
+            if kex and any(_pq_kex(a) for a in known):
+                out.append(("ssh-kex-removed", line, "SSH-PQ-KEX-REMOVED", usage, ev, ",".join(names)))
+            continue
+        if known:
+            out.append((pid + ("-added" if mode == "+" else ""), line, known[0], usage, ev, ",".join(names)))
     return out
