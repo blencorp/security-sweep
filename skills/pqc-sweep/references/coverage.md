@@ -36,10 +36,19 @@
 
 ## Keys and certificates
 
-- PEM certificates and public keys: key algorithm, RSA size or EC curve, signature algorithm, expiry
+- PEM certificates and public keys: key algorithm, RSA size or EC curve, ML-KEM/ML-DSA parameter set, expiry
+- Each certificate is two records: its own key, and the signature its issuer put on it (an ML-DSA key in a certificate signed with RSA still depends on RSA). A weak hash in that signature (SHA-1, MD5, SHA-224) sets the second record's class.
+- Certificate role from basicConstraints and whether issuer and subject names are identical: `possible root` (a self-issued CA; trust is never checked), `CA`, `self-issued` or `end entity`. A CA key is a signature key; otherwise keyUsage decides what the key is for, and without keyUsage it stays undetermined. Extended key usage (serverAuth, codeSigning, ...) is recorded. `plan` lists CA certificates first among signatures.
 - PEM private keys: reported from the header only (`RSA`, `EC`, `DSA` or unknown). The contents are never decoded.
 - OpenSSH public keys in `.pub` and `authorized_keys` files (with comments or key options)
 - Binary key stores (`.p12 .pfx .jks .keystore .der .p7b .bks`), binary DER certificates, CRLs and symlinked files are listed as not inspected
+
+## Signing setups and host keys (inventory, not findings)
+
+- CI and release files (`.github/workflows/*`, `.gitlab-ci.yml`, `.circleci/config.yml`, `azure-pipelines.yml`, `Jenkinsfile`, `bitbucket-pipelines.yml`, `.buildkite/*`, `.goreleaser.yml`): cosign, sigstore/attestation actions, `gpg --sign`, `codesign`, `signtool sign`, `jarsigner`, `notation sign`, `npm publish --provenance`, goreleaser `signs`
+- `package.json` `publishConfig.provenance`, `.npmrc` `provenance=true`
+- sshd `HostKey` and `HostCertificate` paths (the files are not read)
+- The keys these use live outside the repository, so their algorithms are not known and nothing is classified; each entry says to check it. They do not change the scan status.
 
 ## Files a migration will not touch
 

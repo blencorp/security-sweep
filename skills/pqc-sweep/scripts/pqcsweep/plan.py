@@ -232,9 +232,14 @@ def plan_all(scan):
     signatures, the rest), keeping the scan's order, and so its IDs, within a
     tier."""
     plans = [plan_one(f, scan) for f in scan["findings"]]
+    roles = {f["id"]: f.get("role") for f in scan["findings"]}
     for p in plans:
         p["priority"] = priority(p)
-    return sorted(plans, key=lambda p: p["priority"])
+        if roles.get(p["id"]):
+            p["role"] = roles[p["id"]]
+    # Within a tier, CA certificates first: everything they issued depends on them.
+    rank = {"possible root": 0, "CA": 1}
+    return sorted(plans, key=lambda p: (p["priority"], rank.get(p.get("role"), 2)))
 
 
 def find(scan, fid):

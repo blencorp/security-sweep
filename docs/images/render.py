@@ -225,19 +225,25 @@ def main():
         render("pqc-sweep-question", "Where do we use SHA-1?",
                shot("pqc_sweep.py scan --repo . --algorithm SHA-1", "\n\n".join(keep + ["..."])))
 
-        run([PQC, "scan", "--repo", "."], app, env)
+        scan = json.loads(run([PQC, "scan", "--repo", ".", "--json"], app, env))
+
+        def fid(algorithm, file):
+            return next(f["id"] for f in scan["findings"] if f["algorithm"] == algorithm and f["file"] == file)
+        tdea, ecdh, rsa, sha1 = (fid("TDEA", "lib/Legacy.php"), fid("ECDH", "src/tokens.js"), fid("RSA", "src/tokens.js"),
+                                 fid("SHA-1", "src/tokens.js"))
         out = drop_paths(run([PQC, "plan", "--repo", "."], app, env), tmp)
-        keep = gaps(out, ("## 1.", "NIST says these", "F6:", "## 2.", "Traffic recorded", "F5:", "## 3.", "Classical signature", "F4:", "## 4.", "Symmetric"))
+        keep = gaps(out, ("## 1.", "NIST says these", tdea + ":", "## 2.", "Traffic recorded", ecdh + ":", "## 3.",
+                          "Classical signature", rsa + ":", "## 4.", "Symmetric"))
         render("pqc-sweep-plan", "pqc-sweep plan", shot("pqc_sweep.py plan --repo .", keep))
 
-        run([PQC, "plan", "--repo", ".", "--fix", "F8", "--approve", "migration"], app, env)
+        run([PQC, "plan", "--repo", ".", "--fix", sha1, "--approve", "migration"], app, env)
         path = os.path.join(app, "src", "tokens.js")
         with open(path) as f:
             code = f.read()
         with open(path, "w") as f:
             f.write(code.replace("createHash('sha1')", "createHash('sha256')", 1))
-        out = drop_paths(run([PQC, "check", "F8", "--repo", ".", "--tests", "pass"], app, env), tmp)
-        render("pqc-sweep-check", "pqc-sweep check", shot("pqc_sweep.py check F8 --repo . --tests pass", out.strip()))
+        out = drop_paths(run([PQC, "check", sha1, "--repo", ".", "--tests", "pass"], app, env), tmp)
+        render("pqc-sweep-check", "pqc-sweep check", shot("pqc_sweep.py check %s --repo . --tests pass" % sha1, out.strip()))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

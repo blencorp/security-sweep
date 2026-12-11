@@ -23,7 +23,7 @@ if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 
 import pqc_sweep  # noqa: E402
-from pqcsweep import configs, keys, patterns, rules, runtimes  # noqa: E402
+from pqcsweep import configs, facets, inventory, keys, patterns, rules, runtimes  # noqa: E402
 
 PROBE_NODE22_NO_PQC = {
     "node": {"runtime": "node", "version": "22.11.0", "openssl": "3.0.15", "local": True, "command": "node",
@@ -125,8 +125,9 @@ class InventoryTest(unittest.TestCase):
             self.assertTrue(any(s.split("-")[0] in f["ref"] or s in f["ref"] for s in srcs), f["ref"])
 
     def test_certificate_details_and_expiry_note(self):
-        cert = _by(self.scan["findings"], "RSA", "certs/server.crt")[0]
+        cert = [f for f in _by(self.scan["findings"], "RSA", "certs/server.crt") if f["pattern"] == "pem-certificate"][0]
         self.assertEqual(cert["bits"], 2048)
+        self.assertEqual(cert["role"], "possible root")
         self.assertEqual(cert["signed_with"], "RSA-SHA-256")
         self.assertIn("after 2035", cert.get("note", ""))
 
@@ -1505,6 +1506,118 @@ class SshPhase0Test(unittest.TestCase):
         e.run("scan", "--repo", e.repo)
         _, plans = e.json("plan", "--repo", e.repo)
         self.assertEqual([p["algorithm"] for p in plans], ["TDEA", "ECDH"])
+
+
+def _make_cert(tmp, key_args, ext, issuer=None):
+    """A real certificate made with the openssl CLI (key, then cert)."""
+    key = os.path.join(tmp, "k%d.pem" % len(os.listdir(tmp)))
+    subprocess.run(["openssl", "genpkey", "-out", key] + key_args, check=True, capture_output=True)
+    crt = key + ".crt"
+    cmd = ["openssl", "req", "-new", "-x509", "-key", key, "-subj", "/CN=t", "-days", "30", "-out", crt]
+    if issuer:
+        csr = key + ".csr"
+        subprocess.run(["openssl", "req", "-new", "-key", key, "-subj", "/CN=leaf", "-out", csr], check=True, capture_output=True)
+        extf = key + ".ext"
+        with open(extf, "w") as fh:
+            fh.write("\n".join(ext) + "\n")
+        cmd = ["openssl", "x509", "-req", "-in", csr, "-CA", issuer[1], "-CAkey", issuer[0], "-days", "30",
+               "-extfile", extf, "-out", crt]
+    else:
+        for e in ext:
+            cmd += ["-addext", e]
+    subprocess.run(cmd, check=True, capture_output=True)
+    with open(crt) as fh:
+        return key, crt, fh.read()
+
+
+def _openssl_has(alg):
+    try:
+        return subprocess.run(["openssl", "genpkey", "-algorithm", alg], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+class CertificateTest(unittest.TestCase):
+    def setUp(self):
+        if not shutil.which("openssl"):
+            self.skipTest("openssl not on PATH")
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def _items(self, pem):
+        return [x for x in inventory._key_findings("c.crt", keys.scan_text(pem))]
+
+    def test_roles_and_key_usage(self):
+        ca = _make_cert(self.tmp, ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
+                        ["basicConstraints=critical,CA:TRUE", "keyUsage=keyCertSign,cRLSign"])
+        leaf = _make_cert(self.tmp, ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"],
+                          ["basicConstraints=CA:FALSE", "keyUsage=keyAgreement", "extendedKeyUsage=serverAuth"], issuer=ca)
+        c = keys.scan_text(ca[2])[0]
+        self.assertEqual((c["role"], c["self_issued"]), ("possible root", True))
+        self.assertEqual(c["key_usage"], ["keyCertSign", "cRLSign"])
+        recs = self._items(leaf[2])
+        subj = [f for f in recs if f["pattern"] == "pem-certificate"][0]
+        self.assertEqual((subj["algorithm"], subj["usage"], subj["role"], subj["eku"]),
+                         ("ECDH", "key-establishment", "end entity", ["serverAuth"]))
+        iss = [f for f in recs if f["pattern"] == "cert-issuer-signature"][0]
+        self.assertEqual((iss["algorithm"], iss["usage"]), ("ECDSA", "signature"))
+
+    def test_leaf_without_key_usage_stays_undetermined(self):
+        leaf = _make_cert(self.tmp, ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], ["basicConstraints=CA:FALSE"])
+        subj = [f for f in self._items(leaf[2]) if f["pattern"] == "pem-certificate"][0]
+        self.assertEqual((subj["usage"], subj["role"]), ("undetermined", "self-issued"))
+
+    def test_pq_key_signed_with_rsa_still_depends_on_rsa(self):
+        if not _openssl_has("ML-DSA-65"):
+            self.skipTest("openssl without ML-DSA")
+        ca = _make_cert(self.tmp, ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+                        ["basicConstraints=critical,CA:TRUE", "keyUsage=keyCertSign"])
+        leaf = _make_cert(self.tmp, ["-algorithm", "ML-DSA-65"], ["keyUsage=digitalSignature"], issuer=ca)
+        recs = {f["pattern"]: f for f in self._items(leaf[2])}
+        self.assertEqual((recs["pem-certificate"]["algorithm"], recs["pem-certificate"]["params"]), ("ML-DSA", "ML-DSA-65"))
+        self.assertEqual((recs["cert-issuer-signature"]["algorithm"], recs["cert-issuer-signature"]["class"]),
+                         ("RSA", "quantum-vulnerable"))
+
+    def test_sha1_issuer_signature_is_one_disallowed_record(self):
+        c = _make_cert(self.tmp, ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"], [])
+        der_items = keys.scan_text(c[2])
+        der_items[0]["sig_hash"] = "SHA-1"
+        recs = [f for f in inventory._key_findings("c.crt", der_items) if f["pattern"] == "cert-issuer-signature"]
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["class"], "disallowed")
+        self.assertIn("SHA-1", facets.of_finding(recs[0]))
+
+
+class SigningInventoryTest(unittest.TestCase):
+    def test_signing_setups_and_host_keys_are_listed_not_classified(self):
+        e = SshConfigTest._project(self, {
+            ".github/workflows/release.yml": "steps:\n  - uses: sigstore/cosign-installer@v3\n  - run: cosign sign --yes img\n"
+                                             "  - run: npm publish --provenance\n",
+            ".goreleaser.yaml": "signs:\n  - artifacts: checksum\n",
+            "package.json": '{"name": "x", "publishConfig": {"provenance": true}}',
+            "etc/ssh/sshd_config": "HostKey /etc/ssh/ssh_host_rsa_key\n",
+            "docs/notes.md": "cosign sign is how we do it\n",
+        })
+        _, scan = e.json("scan", "--repo", e.repo)
+        tools = {(x["tool"], x["file"]) for x in scan["signing"]}
+        self.assertEqual(tools, {("goreleaser signs", ".goreleaser.yaml"), ("cosign", ".github/workflows/release.yml"),
+                                 ("npm provenance", ".github/workflows/release.yml"), ("npm provenance", "package.json"),
+                                 ("sshd HostKey", "etc/ssh/sshd_config")})
+        self.assertEqual(scan["findings"], [])
+        self.assertEqual(scan["status"], "COMPLETE")
+        _, out = e.run("scan", "--repo", e.repo)
+        self.assertIn("## Signing setups and host keys", out)
+        self.assertIn("(path only, not read)", out)
+
+
+class CaFirstTest(unittest.TestCase):
+    def test_ca_certificates_lead_the_signature_tier(self):
+        e = Env("app")
+        self.addCleanup(e.close)
+        e.run("scan", "--repo", e.repo)
+        _, plans = e.json("plan", "--repo", e.repo)
+        sig = [p for p in plans if p["priority"] == 3]
+        self.assertEqual(sig[0]["role"], "possible root")
 
 
 class PlanPriorityTest(unittest.TestCase):

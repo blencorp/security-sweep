@@ -172,17 +172,17 @@ Start our post-quantum migration.
 <img src="docs/images/pqc-sweep-question.png" width="820" alt="pqc-sweep scan --algorithm SHA-1 on a sample app: two deprecated uses, HMAC-SHA-1 in lib/Legacy.php line 25 and SHA-1 in src/tokens.js line 9, followed by what NIST says about each with the source.">
 </p>
 
-- **scan** inventories JavaScript/TypeScript and PHP code, nginx, Apache and Caddy TLS settings, OpenSSH key exchange, signature, cipher and MAC lists, PEM and SSH certificates and keys, and cryptography libraries in lockfiles. Each finding says what NIST says about it, with the source. Approved and post-quantum uses (SHA-256, AES, ML-KEM, ML-DSA, hybrid TLS groups) are inventoried too, so `scan --algorithm <name>` answers the next advisory in one command. Other languages, algorithms chosen at run time and binary key stores make the result INCOMPLETE.
+- **scan** inventories JavaScript/TypeScript and PHP code, nginx, Apache and Caddy TLS settings, OpenSSH key exchange, signature, cipher and MAC lists, PEM and SSH certificates and keys (with each certificate's role and its issuer's signature), signing setups in CI and release files, and cryptography libraries in lockfiles. Each finding says what NIST says about it, with the source. Approved and post-quantum uses (SHA-256, AES, ML-KEM, ML-DSA, hybrid TLS groups) are inventoried too, so `scan --algorithm <name>` answers the next advisory in one command. Other languages, algorithms chosen at run time and binary key stores make the result INCOMPLETE.
 - **plan** lists findings in priority order (anything already disallowed, then key establishment and TLS versions, then signatures, then hashes, MACs and ciphers, following the EO 14412 dates) and gives each a target (from [`rules.json`](skills/pqc-sweep/rules.json)), a compatibility note and a status. Nothing is ready without approval: every migration changes stored hashes, ciphertexts, tokens or what peers must support. A post-quantum target is *blocked* unless the runtime the project declares was probed and can actually do it (`node -e`, `php -r`, `openssl list` and `ssh -Q kex`, or the command you give for production, such as `--node-cmd "docker run --rm node:22.11.0 node"` or `--ssh-cmd "ssh bastion ssh"`).
 - **check** and **revert** work like security-sweep's. Only the planned files may change, exactly one planned use must be gone, the planned target must appear at that call site (used the same way, with the planned parameters), nothing weaker may be introduced, and tests decide. `check` prints the diff, because it proves the call site changed, not that the new code runs.
 
 <p align="center">
-<img src="docs/images/pqc-sweep-plan.png" width="820" alt="pqc-sweep plan in four priority tiers. 1, already disallowed: F6, Triple DES encryption, needs approval with target AES-256-GCM. 2, key establishment and TLS versions: F5, ECDH, is blocked because ML-KEM is not available in the declared node 22.11.0. 3, signatures: F4, an RSA signature, is blocked because ML-DSA is not available. 4, hashes, MACs and ciphers. Each tier gives its reason and reference date."><br>
+<img src="docs/images/pqc-sweep-plan.png" width="820" alt="pqc-sweep plan in four priority tiers. 1, already disallowed: F7, Triple DES encryption, needs approval with target AES-256-GCM. 2, key establishment and TLS versions: F6, ECDH, is blocked because ML-KEM is not available in the declared node 22.11.0. 3, signatures: F5, an RSA signature, is blocked because ML-DSA is not available. 4, hashes, MACs and ciphers. Each tier gives its reason and reference date."><br>
 <sub><b>plan</b>: findings in priority order, already-disallowed and key establishment first, each with a target, a compatibility note and a status. A post-quantum target is blocked when the declared runtime can't do it.</sub>
 </p>
 
 <p align="center">
-<img src="docs/images/pqc-sweep-check.png" width="820" alt="pqc-sweep check F8: migrated. Scope, rescan and tests passed; the call site now uses SHA-256, and the one-line diff from createHash('sha1') to createHash('sha256') is shown."><br>
+<img src="docs/images/pqc-sweep-check.png" width="820" alt="pqc-sweep check F9: migrated. Scope, rescan and tests passed; the call site now uses SHA-256, and the one-line diff from createHash('sha1') to createHash('sha256') is shown."><br>
 <sub><b>check</b>: only the planned file changed, the old use is gone and the target is at that call site. The diff is shown for review.</sub>
 </p>
 
@@ -193,9 +193,9 @@ PQC="python3 ~/.claude/skills/pqc-sweep/scripts/pqc_sweep.py"   # wherever the s
 $PQC scan --repo .
 $PQC scan --repo . --algorithm SHA-1      # where do we use X?
 $PQC plan --repo .
-$PQC plan --repo . --fix F8 --approve migration
-$PQC check F8 --repo . --tests pass       # after applying
-$PQC revert F8 --repo . --reason "test failed"
+$PQC plan --repo . --fix F9 --approve migration
+$PQC check F9 --repo . --tests pass       # after applying
+$PQC revert F9 --repo . --reason "test failed"
 $PQC report --repo .
 ```
 

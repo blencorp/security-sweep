@@ -11,7 +11,7 @@ import fnmatch
 import os
 import time
 
-from . import __version__, configs, facets, keys, lockfiles, patterns, rules, runtimes, snapshot
+from . import __version__, configs, facets, keys, lockfiles, patterns, rules, runtimes, signing, snapshot
 
 MAX_BYTES = 2 * 1024 * 1024
 
@@ -83,6 +83,44 @@ def _finding(rel, line, source, pid, algo, usage, evidence, token=None, **extra)
     return f
 
 
+_SIG_BITS = {"digitalSignature", "nonRepudiation", "keyCertSign", "cRLSign"}
+_KE_BITS = {"keyEncipherment", "keyAgreement", "dataEncipherment"}
+
+
+def _cert_key_usage(it, usage):
+    """What a certificate's own key is for: a CA key signs certificates;
+    otherwise keyUsage decides; without keyUsage it stays what the key type
+    says (often undetermined)."""
+    ku = set(it.get("key_usage") or [])
+    if it.get("role") in ("CA", "possible root") or "keyCertSign" in ku:
+        return "signature"
+    if ku:
+        s, e = bool(ku & _SIG_BITS), bool(ku & _KE_BITS)
+        if s != e:
+            return "signature" if s else "key-establishment"
+        return "undetermined"
+    return usage
+
+
+def _issuer_signature(rel, it):
+    """The signature the issuer put on the certificate, classified on its own:
+    an ML-DSA key in a certificate signed with RSA still depends on RSA. A weak
+    hash in that signature (SHA-1, MD5, SHA-224) sets the class."""
+    name = "%s%s" % (it["sig_algo"], ("-" + it["sig_hash"]) if it.get("sig_hash") else "")
+    extra = {"sig_algo": it["sig_algo"], "role": it.get("role")}
+    if it.get("sig_hash"):
+        extra["sig_hash"] = it["sig_hash"]
+    if it.get("sig_params"):
+        extra["params"] = it["sig_params"]
+    f = _finding(rel, it["line"], "certificate", "cert-issuer-signature", it["sig_algo"], "signature",
+                 "CERTIFICATE signed by its issuer with %s" % name, name, **extra)
+    if it.get("sig_hash") in ("SHA-1", "MD5", "SHA-224"):
+        cls, status, ref = classify(it["sig_hash"], "signature")
+        f.update({"class": cls, "status": "%s (signature hash %s)" % (status, it["sig_hash"]), "ref": ref})
+        f.pop("deadlines", None)
+    return f
+
+
 def _key_findings(rel, items):
     out = []
     for it in items:
@@ -98,22 +136,24 @@ def _key_findings(rel, items):
         elif k in ("certificate", "public-key", "ssh-public-key"):
             key = it["key"]
             algo, usage = key["algo"], key["usage"]
-            if k == "certificate" and algo == "EC":
-                algo, usage = "ECDSA", "signature"
-            if k == "certificate" and algo == "RSA":
-                usage = "signature"
+            if k == "certificate":
+                usage = _cert_key_usage(it, usage)
+                if algo == "EC" and usage != "undetermined":
+                    algo = "ECDSA" if usage == "signature" else "ECDH"
             desc = [algo]
             if key.get("bits"):
                 desc.append("%d-bit" % key["bits"])
             if key.get("curve"):
                 desc.append(key["curve"])
-            extra = {k2: key[k2] for k2 in ("bits", "curve", "type") if key.get(k2)}
+            extra = {k2: key[k2] for k2 in ("bits", "curve", "type", "params") if key.get(k2)}
             if k == "certificate":
+                extra.update({k2: it[k2] for k2 in ("role", "key_usage", "eku", "self_issued") if it.get(k2) is not None})
                 extra["not_after"] = it.get("not_after")
                 extra["signed_with"] = "%s%s" % (it["sig_algo"], ("-" + it["sig_hash"]) if it.get("sig_hash") else "")
                 extra["sig_algo"] = it["sig_algo"]
                 if it.get("sig_hash"):
                     extra["sig_hash"] = it["sig_hash"]
+                desc.append(it["role"])
                 desc.append("signed with " + extra["signed_with"])
                 if it.get("not_after"):
                     desc.append("expires " + it["not_after"])
@@ -127,9 +167,8 @@ def _key_findings(rel, items):
                 elif int(na[:4]) > 2030:
                     f["note"] = "Valid until %s, after NIST deprecates quantum-vulnerable signatures (after 2030, IR 8547 Table 2)" % na
             out.append(f)
-            if k == "certificate" and it.get("sig_hash") in ("SHA-1", "MD5", "SHA-224"):
-                out.append(_finding(rel, it["line"], k, "cert-signature-hash", it["sig_hash"], "signature",
-                                    "CERTIFICATE signed with %s-%s" % (it["sig_algo"], it["sig_hash"]), it["sig_hash"]))
+            if k == "certificate":
+                out.append(_issuer_signature(rel, it))
         elif k == "unparsed-pem":
             out.append(_finding(rel, it["line"], "pem", "pem-unparsed", "unrecognized:" + it["label"], "undetermined",
                                 "%s (could not be parsed)" % it["label"]))
@@ -180,7 +219,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
     all_files = snapshot.project_files(repo)
     files = [f for f in all_files if not excluded(f, exclude)]
     n_excluded = len(all_files) - len(files)
-    findings, incomplete, warnings = [], [], []
+    findings, incomplete, warnings, signing_items = [], [], [], []
     scanned = {"js": 0, "php": 0, "config": 0, "keys": 0}
     not_scanned, skipped = {}, []
     for rel in files:
@@ -215,6 +254,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
             if lang or is_conf or is_caddy or is_ssh or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
                 skipped.append({"path": rel, "reason": "binary content, not scanned" if err == "binary" else err})
             continue
+        signing_items.extend(signing.scan_text(rel, text, is_ssh and configs.is_ssh_server_config(rel)))
         if lang:
             scanned[lang] += 1
             hits, warning = patterns.scan_text(text, lang)
@@ -273,7 +313,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
         "tool": "pqc-sweep", "version": __version__, "repo": repo, "generated_at": _now(),
         "status": "INCOMPLETE" if incomplete else "COMPLETE", "incomplete": incomplete,
         "coverage": {"scanned": scanned, "not_scanned": not_scanned, "skipped": skipped, "excluded": list(exclude)},
-        "findings": attention, "inventory": inventory, "dependencies": deps,
+        "findings": attention, "inventory": inventory, "dependencies": deps, "signing": signing_items,
         "runtimes": {"declared": decl, "probes": probes},
         "blind_spots": list(BLIND_SPOTS) + (["%d file(s) skipped at your request (--exclude %s)" % (n_excluded, " ".join(exclude))]
                                             if n_excluded else []),

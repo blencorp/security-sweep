@@ -72,6 +72,13 @@ def scan_markdown(scan):
         for x in scan["inventory"]:
             out.append("| %s | %s | %s | %s | `%s` |" % (x["id"], _md(x["algorithm"]), x["usage"], _md(_where(x)), _md(x["evidence"])))
         out.append("")
+    if scan.get("signing"):
+        out += ["## Signing setups and host keys (inventory, not findings)", "",
+                "Their keys live outside the repository, so their algorithms are not known here: check each one.", "",
+                "| Tool | Where | Matched |", "| --- | --- | --- |"]
+        for x in scan["signing"]:
+            out.append("| %s | %s:%d | `%s` |" % (_md(x["tool"]), _md(x["file"]), x["line"], _md(x["evidence"])))
+        out.append("")
     if scan["dependencies"]:
         out += ["## Cryptography libraries in lockfiles (context, not findings)", "", "| Package | Version | Direct | Provides | Lockfile |",
                 "| --- | --- | --- | --- | --- |"]
