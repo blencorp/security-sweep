@@ -54,6 +54,18 @@ SIG_OIDS = {
     "2.16.840.1.101.3.4.3.18": ("ML-DSA", None),
     "2.16.840.1.101.3.4.3.19": ("ML-DSA", None),
 }
+# Parameter sets, kept so `scan --algorithm ML-DSA-87` can answer.
+PQ_PARAMS = {
+    "2.16.840.1.101.3.4.3.17": "ML-DSA-44", "2.16.840.1.101.3.4.3.18": "ML-DSA-65", "2.16.840.1.101.3.4.3.19": "ML-DSA-87",
+    "2.16.840.1.101.3.4.4.1": "ML-KEM-512", "2.16.840.1.101.3.4.4.2": "ML-KEM-768", "2.16.840.1.101.3.4.4.3": "ML-KEM-1024",
+}
+# RFC 5280 extensions: basicConstraints, keyUsage, extKeyUsage.
+EXT_BASIC, EXT_KU, EXT_EKU = "2.5.29.19", "2.5.29.15", "2.5.29.37"
+KU_BITS = ("digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment", "keyAgreement", "keyCertSign",
+           "cRLSign", "encipherOnly", "decipherOnly")
+EKU_NAMES = {"1.3.6.1.5.5.7.3.1": "serverAuth", "1.3.6.1.5.5.7.3.2": "clientAuth", "1.3.6.1.5.5.7.3.3": "codeSigning",
+             "1.3.6.1.5.5.7.3.4": "emailProtection", "1.3.6.1.5.5.7.3.8": "timeStamping",
+             "1.3.6.1.5.5.7.3.9": "OCSPSigning", "2.5.29.37.0": "anyExtendedKeyUsage"}
 CURVE_OIDS = {
     "1.2.840.10045.3.1.7": "P-256",
     "1.3.132.0.34": "P-384",
@@ -123,6 +135,8 @@ def spki(seq_value):
     oid = _oid(alg[0][1])
     algo, usage = KEY_OIDS.get(oid, ("unrecognized:" + oid, "undetermined"))
     info = {"algo": algo, "usage": usage, "oid": oid}
+    if oid in PQ_PARAMS:
+        info["params"] = PQ_PARAMS[oid]
     if algo == "EC" and len(alg) > 1 and alg[1][0] == 0x06:
         info["curve"] = CURVE_OIDS.get(_oid(alg[1][1]), _oid(alg[1][1]))
     if algo == "RSA":
@@ -136,6 +150,41 @@ def spki(seq_value):
     return info
 
 
+def _extensions(tbs, k):
+    """-> {"ca": bool|None, "key_usage": [names]|None, "eku": [names]|None}"""
+    out = {"ca": None, "key_usage": None, "eku": None}
+    for tag, val in tbs[k + 6:]:
+        if tag != 0xA3:  # [3] extensions
+            continue
+        for _, ext in _children(_children(val)[0][1]):
+            parts = _children(ext)
+            oid = _oid(parts[0][1])
+            body = parts[-1][1]  # OCTET STRING (after an optional critical BOOLEAN)
+            if oid == EXT_BASIC:
+                inner = _children(_tlv(body, 0)[1])
+                out["ca"] = bool(inner and inner[0][0] == 0x01 and inner[0][1] not in (b"", b"\x00"))
+            elif oid == EXT_KU:
+                _, bits, _ = _tlv(body, 0)
+                unused, data = bits[0], bits[1:]
+                names = []
+                for i, name in enumerate(KU_BITS):
+                    byte, bit = divmod(i, 8)
+                    if byte < len(data) and data[byte] & (0x80 >> bit) and not (byte == len(data) - 1 and bit >= 8 - unused):
+                        names.append(name)
+                out["key_usage"] = names
+            elif oid == EXT_EKU:
+                out["eku"] = [EKU_NAMES.get(_oid(v), _oid(v)) for _, v in _children(_tlv(body, 0)[1])]
+    return out
+
+
+def _role(ca, self_issued):
+    """What the certificate is, from what it says. Trust is never checked: a
+    self-issued CA is only a possible root."""
+    if ca:
+        return "possible root" if self_issued else "CA"
+    return "self-issued" if self_issued else "end entity"
+
+
 def certificate(der):
     tag, cert, _ = _tlv(der, 0)
     kids = _children(cert)
@@ -145,8 +194,17 @@ def certificate(der):
     key = spki(tbs[k + 5][1])
     sig_oid = _oid(_children(kids[1][1])[0][1])
     sig_algo, sig_hash = SIG_OIDS.get(sig_oid, ("unrecognized:" + sig_oid, None))
-    return {"key": key, "sig_algo": sig_algo, "sig_hash": sig_hash, "sig_oid": sig_oid,
-            "not_after": _time(*validity[1])}
+    try:
+        ext = _extensions(tbs, k)
+    except (DerError, IndexError):
+        ext = {"ca": None, "key_usage": None, "eku": None}
+    self_issued = tbs[k + 2][1] == tbs[k + 4][1]  # issuer and subject names, byte for byte
+    out = {"key": key, "sig_algo": sig_algo, "sig_hash": sig_hash, "sig_oid": sig_oid,
+           "not_after": _time(*validity[1]), "self_issued": self_issued, "role": _role(ext["ca"], self_issued),
+           "key_usage": ext["key_usage"], "eku": ext["eku"]}
+    if sig_oid in PQ_PARAMS:
+        out["sig_params"] = PQ_PARAMS[sig_oid]
+    return out
 
 
 def _private_key_type(label):

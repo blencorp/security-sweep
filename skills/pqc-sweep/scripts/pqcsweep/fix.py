@@ -1,4 +1,4 @@
-"""cipher-sweep check / revert.
+"""pqc-sweep check / revert.
 
 check: since plan --fix, the project may have changed only in the planned
 files; the targeted finding must be gone from them, and no new finding that
@@ -113,6 +113,17 @@ def check(repo, run_dir, scan, fid, tests=None):
     introduced = [attention[k] for k in (now - before) if k in attention
                   and not (attention[k]["class"] == "legacy-use" and attention[k]["algorithm"] == p["algorithm"])]
     added_inventory = [x for x in after if not rules.needs_attention(x["class"]) and (now - before)[x["key"]] > 0]
+    if rec["finding"].get("pattern") in ("ssh-member", "ssh-sha1"):
+        others_gone, introduced = _repreferred(rec, after, others_gone, introduced)
+    if rec["finding"].get("source") == "ssh-config":
+        # Reordering a list can turn the old preferred entry into a fallback
+        # that is a finding of its own: it was already there, so not new.
+        f0 = rec["finding"]
+        listed = {n.lower() for n in (f0.get("list") or [m["name"] for m in f0.get("members") or []])}
+        introduced = [x for x in introduced if not (x["pattern"] in ("ssh-member", "ssh-sha1") and _near(rec, x, repo)
+                                                    and (x.get("member") or "").lower() in listed)]
+    exclusions_ok = rec["finding"].get("pattern") != "ssh-kex-removed" or _exclusions_kept(repo, rec, d)
+    list_ok = rec["finding"].get("pattern") not in ("ssh-member", "ssh-sha1") or _member_removed(repo, rec, d)
 
     if tests is None:
         tests = prior.get("tests") if prior.get("checked_snapshot") == snapshot.take(repo) else None
@@ -133,6 +144,10 @@ def check(repo, run_dir, scan, fid, tests=None):
         status = "too_broad"
     elif introduced:
         status = "introduced"
+    elif not exclusions_ok:
+        status = "exclusions_changed"
+    elif not list_ok:
+        status = "list_changed"
     elif p.get("target_algorithms") and not target_seen:
         status = "no_target"
     elif tests is None:
@@ -185,10 +200,117 @@ def _targets_at_site(repo, rec, after, gained):
             continue
         if tok_re and not (x.get("token") and tok_re.search(x["token"])):
             # node-forge takes the AES key size from the key: 'AES-GCM'.
-            if not (x["pattern"] == "forge-cipher" and re.match(r"(?i)^aes-gcm$", x.get("token") or "")):
+            # These APIs take the AES size from the key, so the token is 'aes-gcm'.
+            if not (x["pattern"] in ("forge-cipher", "py-cipher", "py-aead", "pycryptodome-cipher")
+                    and re.match(r"(?i)^aes-gcm$", x.get("token") or "")):
                 continue
         out.append(x)
     return out
+
+
+_SSH_DIRECTIVES = ("ssh-kex", "ssh-sig", "ssh-cipher", "ssh-mac", "ssh-kex-added", "ssh-sig-added", "ssh-cipher-added",
+                   "ssh-mac-added")
+
+
+def _near(rec, x, repo):
+    f = rec["finding"]
+    try:
+        with open(os.path.join(repo, f["file"]), "rb") as fh:
+            grown = max(0, fh.read().count(b"\n") - (rec.get("line_counts") or {}).get(f["file"], 0))
+    except OSError:
+        grown = 0
+    return x["file"] == f["file"] and f["line"] - 3 <= x["line"] <= f["line"] + 3 + grown
+
+
+def _repreferred(rec, after, others_gone, introduced):
+    """Removing one member of an OpenSSH list can change which member is
+    preferred, which changes that directive's finding. That is part of the
+    planned change when the newly preferred algorithm was already in the list;
+    anything else still counts."""
+    f = rec["finding"]
+    listed = {n.lower() for n in f.get("list") or []} - {(f.get("member") or "").lower()}
+    kw = (f.get("keyword") or "").lower()
+    now_dirs = [x for x in after if x["pattern"] in _SSH_DIRECTIVES and x["file"] == f["file"]
+                and (x.get("preferred") or "").lower() in listed and x["evidence"].lower().startswith(kw + " ")]
+    member = (f.get("member") or "").lower()
+    # Only this directive's own finding may go (its preferred entry changed,
+    # or it held only this member); _member_removed checks the list itself.
+    d = f.get("directive") or [None, None, None]
+    own = "|".join((d[0] or "", f["file"], d[1] or "", d[2] or ""))
+
+    def same_member(k):
+        # The member's other finding (its own class, or its SHA-1) goes with it.
+        pid, rel, _, ev = k.split("|", 3)
+        ev = ev.lower()
+        return pid in ("ssh-member", "ssh-sha1") and rel == f["file"] and \
+            (ev.endswith(" ... " + member) or ev.endswith(" ... " + member + " (sha-1)"))
+    gone = [k for k in others_gone if k != own and not same_member(k)]
+    keep = [x for x in introduced if not (x["pattern"] in _SSH_DIRECTIVES and x in now_dirs)]
+    return gone, keep
+
+
+def _line_edit(d, repo, rec):
+    """How the planned file changed against its plan-time copy, when the
+    change is confined to the finding's line: ("deleted", None) or
+    ("replaced", new_line). None when any other line changed (added, removed
+    or edited), however harmless it looks."""
+    import difflib
+    f = rec["finding"]
+    try:
+        with open(os.path.join(d, "before", f["file"]), encoding="utf-8", errors="replace") as fh:
+            old = fh.read().splitlines()
+        with open(os.path.join(repo, f["file"]), encoding="utf-8", errors="replace") as fh:
+            new = fh.read().splitlines()
+    except OSError:
+        return None
+    i = f["line"] - 1
+    ops = [op for op in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if op[0] != "equal"]
+    if len(ops) != 1:
+        return None
+    tag, i1, i2, j1, j2 = ops[0]
+    if tag == "delete" and (i1, i2) == (i, i + 1):
+        return "deleted", None
+    if tag == "replace" and (i1, i2) == (i, i + 1) and j2 - j1 == 1:
+        return "replaced", new[j1]
+    return None
+
+
+def _parse_directive(line):
+    from . import configs
+    m = configs._SSH_LIST.match(line + "\n")
+    return (m.group(1).lower(), m.group(2).strip('"')) if m else None
+
+
+def _member_removed(repo, rec, d):
+    """Removing one member of an OpenSSH list must change only that line, to
+    exactly the other members in order with the same operator; with no
+    members left, the directive line goes (OpenSSH's default applies)."""
+    f = rec["finding"]
+    member = (f.get("member") or "").lower()
+    rest = [n for n in f.get("list") or [] if n.lower() != member]
+    edit = _line_edit(d, repo, rec)
+    if not edit:
+        return False
+    if not rest:
+        return edit[0] == "deleted"
+    return edit[0] == "replaced" and _parse_directive(edit[1]) == (
+        (f.get("keyword") or "").lower(), (f.get("operator") or "") + ",".join(rest))
+
+
+def _exclusions_kept(repo, rec, d):
+    """Taking mlkem* out of a KexAlgorithms '-' list must change only that
+    line, keeping every other exclusion; with nothing else excluded, the
+    line goes (an empty list, or a new exclusion, is not the planned fix)."""
+    f = rec["finding"]
+    kept = [n.lower() for n in f.get("kept_exclusions") or []]
+    edit = _line_edit(d, repo, rec)
+    if not edit:
+        return False
+    if not kept:
+        return edit[0] == "deleted"
+    parsed = edit[0] == "replaced" and _parse_directive(edit[1])
+    return bool(parsed) and parsed[0] == "kexalgorithms" and parsed[1].startswith("-") and \
+        sorted(n.lower() for n in parsed[1][1:].split(",") if n) == sorted(kept)
 
 
 def _unsafe_paths(repo, rels):
@@ -259,7 +381,7 @@ def _restore(repo, d, rec, restored, removed):
             # directory and rename it over the entry: a symlink put in place
             # since planning is replaced, never followed, and no existing file
             # is reused. The plan-time permissions are restored.
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".cipher-sweep-")
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".pqc-sweep-")
             try:
                 with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
                     shutil.copyfileobj(inp, out)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cipher-sweep: inventory the cryptography a project uses, then migrate it
+"""pqc-sweep: inventory the cryptography a project uses, then migrate it
 one approved change at a time.
 
   scan   --repo DIR          inventory: findings that need attention, approved uses, libraries, runtimes
@@ -9,8 +9,11 @@ one approved change at a time.
   revert ID --repo DIR       restore the planned files
   report --repo DIR          per-finding outcome
 
-Exit codes: 0 done, 1 check failed, 2 INCOMPLETE (something was not scanned
-or could not be classified), 3 usage error.
+  scan   --repo DIR --base REF   PR check: what this change adds compared with REF
+
+Exit codes: 0 done, 1 check failed (or, with scan --base, a regression),
+2 INCOMPLETE (something was not scanned or could not be classified), 3 usage
+error.
 """
 
 import argparse
@@ -21,19 +24,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from ciphersweep import __version__  # noqa: E402
-from ciphersweep import cli  # noqa: E402
+from pqcsweep import __version__  # noqa: E402
+from pqcsweep import cli  # noqa: E402
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="cipher-sweep", description=__doc__,
+    p = argparse.ArgumentParser(prog="pqc-sweep", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--version", action="version", version="cipher-sweep %s" % __version__)
+    p.add_argument("--version", action="version", version="pqc-sweep %s" % __version__)
     sub = p.add_subparsers(dest="command")
 
     def common(sp):
         sp.add_argument("--repo", default=".", help="project directory (default: .)")
-        sp.add_argument("--out", help="run directory (default: ~/.cipher-sweep/<project>-<hash>)")
+        sp.add_argument("--out", help="run directory (default: ~/.pqc-sweep/<project>-<hash>)")
         sp.add_argument("--json", action="store_true")
 
     s = sub.add_parser("scan", help="inventory the project's cryptography")
@@ -47,6 +50,11 @@ def main(argv=None):
                    "\"docker run --rm node:22.11.0 node\" (default: node on PATH)")
     s.add_argument("--php-cmd", metavar="CMD", help="command that runs the production PHP (default: php on PATH)")
     s.add_argument("--openssl-cmd", metavar="CMD", help="command that runs the TLS server's openssl (default: openssl on PATH)")
+    s.add_argument("--python-cmd", metavar="CMD", help="command that runs production's python (default: python3 on PATH)")
+    s.add_argument("--ssh-cmd", metavar="CMD", help="command that runs ssh from the SSH server's OpenSSH (default: ssh on PATH)")
+    s.add_argument("--base", metavar="REF", help="compare with this git revision (a PR check): exit 1 on a regression")
+    s.add_argument("--strict-incomplete", action="store_true",
+                   help="with --base, also fail when files in an unsupported language are added")
 
     pl = sub.add_parser("plan", help="what migrating each finding would take")
     common(pl)

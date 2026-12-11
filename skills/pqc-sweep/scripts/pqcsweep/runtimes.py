@@ -1,13 +1,13 @@
 """Which runtime the project declares, and what a runtime can actually do.
 
 Capabilities are never looked up from a table of versions: they are probed by
-running the runtime (`node -e`, `php -r`, `openssl list`). A probe of the
+running the runtime (`node -e`, `php -r`, `openssl list`, `ssh -Q kex`). A probe of the
 local machine only says something about production when the local version
 matches the declared one, so every verdict carries that match level. To
 probe the runtime production uses, pass a command such as
 `--node-cmd "docker run --rm node:22.11.0 node"`.
 
-CIPHER_SWEEP_PROBE=<file.json> replaces probing with recorded results (tests)."""
+PQC_SWEEP_PROBE=<file.json> replaces probing with recorded results (tests)."""
 
 import json
 import os
@@ -22,6 +22,25 @@ const r={runtime:'node',version:process.version.replace(/^v/,''),openssl:process
 for(const [k,a] of [['ml-kem','ml-kem-768'],['ml-dsa','ml-dsa-65']]){try{c.generateKeyPairSync(a);r.caps[k]=true}catch(e){r.caps[k]=false}}
 try{tls.createSecureContext({ecdhCurve:'X25519MLKEM768'});r.caps['tls-hybrid']=true}catch(e){r.caps['tls-hybrid']=false}
 console.log(JSON.stringify(r));
+"""
+
+PY_PROBE = r"""
+import json, ssl, sys
+r = {"runtime": "python", "version": "%d.%d.%d" % sys.version_info[:3], "openssl": ssl.OPENSSL_VERSION, "caps": {}}
+try:
+    ctx = ssl.create_default_context()
+    # set_groups takes TLS group names; set_ecdh_curve only takes curve names.
+    (getattr(ctx, "set_groups", None) or ctx.set_ecdh_curve)("X25519MLKEM768")
+    r["caps"]["tls-hybrid"] = True
+except Exception:
+    r["caps"]["tls-hybrid"] = False
+for cap, mod in (("ml-kem", "mlkem"), ("ml-dsa", "mldsa")):
+    try:
+        __import__("cryptography.hazmat.primitives.asymmetric." + mod)
+        r["caps"][cap] = True
+    except Exception:
+        r["caps"][cap] = False
+print(json.dumps(r))
 """
 
 PHP_PROBE = r"""
@@ -44,7 +63,7 @@ def _image(ref):
     """'node:22.11.0-alpine' -> ('node', '22.11.0'); 'php:8.3-fpm' -> ('php', '8.3')."""
     name, _, tag = ref.partition("@")[0].partition(":")
     base = name.rsplit("/", 1)[-1]
-    if base not in ("node", "php"):
+    if base not in ("node", "php", "python"):
         return None, None
     m = _VERSION.match(tag or "")
     return base, (m.group(1) if m else (tag or "latest"))
@@ -60,7 +79,7 @@ def _read(repo, rel):
 
 def declared(repo, files):
     """-> {"node": [{"source", "version", "pinned"}], "php": [...]}"""
-    out = {"node": [], "php": []}
+    out = {"node": [], "php": [], "python": []}
 
     def add(rt, src, v):
         m = _VERSION.match(v or "")
@@ -82,11 +101,21 @@ def declared(repo, files):
             add("node", rel, (_read(repo, rel) or "").strip().split()[0] if (_read(repo, rel) or "").strip() else "")
         elif base == ".php-version":
             add("php", rel, (_read(repo, rel) or "").strip())
+        elif base == ".python-version":
+            add("python", rel, (_read(repo, rel) or "").strip().split()[0] if (_read(repo, rel) or "").strip() else "")
+        elif base == "runtime.txt":
+            m = re.match(r"\s*python-(\S+)", _read(repo, rel) or "")
+            if m:
+                add("python", rel, m.group(1))
+        elif base == "pyproject.toml":
+            m = re.search(r'^\s*requires-python\s*=\s*["\']([^"\']+)["\']', _read(repo, rel) or "", re.M)
+            if m:
+                add("python", rel + " (requires-python)", m.group(1))
         elif base == ".tool-versions":
             for line in (_read(repo, rel) or "").splitlines():
                 parts = line.split()
-                if len(parts) >= 2 and parts[0] in ("nodejs", "node", "php"):
-                    add("node" if parts[0] != "php" else "php", rel, parts[1])
+                if len(parts) >= 2 and parts[0] in ("nodejs", "node", "php", "python"):
+                    add({"nodejs": "node", "node": "node"}.get(parts[0], parts[0]), rel, parts[1])
         elif base == "package.json":
             try:
                 data = json.loads(_read(repo, rel) or "{}")
@@ -129,7 +158,7 @@ def _run(cmd, timeout):
 
 
 def _probe_json(cmd, flag, script, label, timeout):
-    out, err = _run(cmd + [flag, script], timeout)
+    out, err = _run(cmd + flag.split() + [script], timeout)
     if err:
         return {"runtime": label, "error": err, "command": " ".join(cmd)}
     try:
@@ -152,16 +181,38 @@ def probe_openssl(cmd):
                      "tls-hybrid": "X25519MLKEM768" in kem}}
 
 
-def probe(node_cmd=None, php_cmd=None, openssl_cmd=None):
+def probe_ssh(cmd):
+    """OpenSSH prints its version on stderr (`ssh -V`) and lists the key
+    exchanges it was built with (`ssh -Q kex`)."""
+    try:
+        r = subprocess.run(cmd + ["-V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"runtime": "ssh", "error": str(e), "command": " ".join(cmd)}
+    ver = (r.stderr or r.stdout).decode("utf-8", "replace").strip().splitlines()
+    kex, err = _run(cmd + ["-Q", "kex"], 30)
+    if err:
+        return {"runtime": "ssh", "error": err, "command": " ".join(cmd)}
+    names = kex.split()
+    return {"runtime": "ssh", "version": ver[0] if ver else None, "command": " ".join(cmd),
+            "caps": {"ssh-mlkem": "mlkem768x25519-sha256" in names}}
+
+
+def probe(node_cmd=None, php_cmd=None, openssl_cmd=None, ssh_cmd=None, python_cmd=None):
     """-> {"node": result|None, "php": ..., "openssl": ...}. A result is None
     when the runtime is not available to probe."""
-    fake = os.environ.get("CIPHER_SWEEP_PROBE")
+    fake = os.environ.get("PQC_SWEEP_PROBE")
     if fake:
         with open(fake) as f:
             return json.load(f)
     res = {}
     for key, cmd, flag, script, default in (("node", node_cmd, "-e", NODE_PROBE, "node"),
-                                            ("php", php_cmd, "-r", PHP_PROBE, "php")):
+                                            ("php", php_cmd, "-r", PHP_PROBE, "php"),
+                                            ("python", python_cmd, "-c", PY_PROBE, "python3")):
+        # Python gets -I (isolated): without it the current directory, which is
+        # usually the scanned project, is first on sys.path, and a json.py or
+        # ssl.py in the project would run during the scan.
+        if key == "python":
+            flag = "-I -c"
         if cmd:
             res[key] = _probe_json(shlex.split(cmd), flag, script, key, 600)
             res[key]["local"] = False
@@ -178,6 +229,14 @@ def probe(node_cmd=None, php_cmd=None, openssl_cmd=None):
         res["openssl"]["local"] = True
     else:
         res["openssl"] = None
+    if ssh_cmd:
+        res["ssh"] = probe_ssh(shlex.split(ssh_cmd))
+        res["ssh"]["local"] = False
+    elif shutil.which("ssh"):
+        res["ssh"] = probe_ssh(["ssh"])
+        res["ssh"]["local"] = True
+    else:
+        res["ssh"] = None
     return res
 
 

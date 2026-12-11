@@ -72,6 +72,9 @@ def of_name(name):
     for key, label in CURVES.items():
         if key != "secp256k1" and key in rest:
             out.add(label)
+    for fn in (rules.ssh_kex_algo, rules.ssh_sig_algo, rules.ssh_cipher_algo, rules.ssh_mac_algo):
+        if fn(raw):
+            out.add(fn(raw))
     g = rules.group_algo(raw)
     if g:
         out.add(g)

@@ -1,13 +1,13 @@
-"""Command implementations behind cipher_sweep.py."""
+"""Command implementations behind pqc_sweep.py."""
 
 import json
 import os
 import shlex
 import sys
 
-from . import fix, inventory, plan, report, state
+from . import fix, guard, inventory, plan, report, state
 
-SCRIPT = "cipher_sweep.py"
+SCRIPT = "pqc_sweep.py"
 
 
 def _print(text):
@@ -38,18 +38,28 @@ def _load_scan(repo, out):
 
 def cmd_scan(args):
     repo = _repo(args)
+    if args.strict_incomplete and not args.base:
+        raise ValueError("--strict-incomplete only applies with --base")
     out = state.run_dir(repo, args.out)
     state.check_outside(repo, out)
-    result = inventory.run(repo, args.node_cmd, args.php_cmd, args.openssl_cmd, args.exclude)
+    result = inventory.run(repo, args.node_cmd, args.php_cmd, args.openssl_cmd, args.exclude, ssh_cmd=args.ssh_cmd,
+                           python_cmd=args.python_cmd)
     state.write_json(os.path.join(out, "scan.json"), result)
     shown = inventory.select(result, args.algorithm)
     md = report.scan_markdown(shown)
     state.write_text(os.path.join(out, "inventory.md"), report.scan_markdown(result))
+    cmp = None
+    if args.base:
+        cmp = guard.compare(guard.scan_base(repo, args.base, args.exclude), result, args.strict_incomplete)
+        shown = dict(shown, comparison=cmp)
+        md = md.rstrip("\n") + "\n\n" + guard.markdown(cmp)
     if args.json:
         _print(json.dumps(shown, indent=2))
     else:
         _print(md)
         _print("Run directory: %s" % out)
+    if cmp is not None:
+        return 1 if cmp["regressions"] else 0
     return 2 if result["status"] == "INCOMPLETE" else 0
 
 
@@ -104,6 +114,8 @@ def cmd_check(args):
             "file_deleted": "a planned file was deleted: removing code is not a migration; revert",
             "unsafe_path": "a planned file is now a symlink or under one: revert; nothing was rescanned or printed",
             "key_material": "a planned file now holds key material or binary content: revert; nothing was rescanned or printed",
+            "list_changed": "the OpenSSH list is not the old list minus that one algorithm: revert and remove only it",
+            "exclusions_changed": "the '-' list lost or changed other exclusions besides mlkem*: revert and remove only mlkem*",
             "rescan_incomplete": "a planned file could not be fully rescanned, so removal is not proven: revert or fix the file",
         }[res["status"]]
         _print("%s: %s" % (res["id"], msg))
@@ -141,8 +153,10 @@ def cmd_report(args):
     out = state.run_dir(repo, args.out)
     scan = _load_scan(repo, out)
     fixes = fix.with_staleness(repo, fix.all_fixes(out))
+    plans = plan.plan_all(scan)
     if args.json:
-        _print(json.dumps({"scan_status": scan["status"], "fixes": [r for _, _, r in fixes]}, indent=2))
+        _print(json.dumps({"scan_status": scan["status"], "fixes": [r for _, _, r in fixes],
+                           "blocked": report.blocked_rows(plans)}, indent=2))
     else:
-        _print(report.final_markdown(scan, fixes))
+        _print(report.final_markdown(scan, fixes, plans))
     return 2 if scan["status"] == "INCOMPLETE" else 0

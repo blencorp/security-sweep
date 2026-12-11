@@ -1,7 +1,7 @@
-"""cipher-sweep scan: inventory the cryptography a project uses.
+"""pqc-sweep scan: inventory the cryptography a project uses.
 
 Sources: JavaScript/TypeScript and PHP code, web server TLS configuration,
-PEM/SSH key and certificate files, and cryptography libraries in lockfiles. Every
+OpenSSH configuration, PEM/SSH key and certificate files, and cryptography libraries in lockfiles. Every
 recognised primitive is recorded, approved ones included, so that when a new
 weakness is disclosed the team can ask "where do we use X". The result is
 INCOMPLETE when something could not be classified or was not scanned."""
@@ -9,14 +9,17 @@ INCOMPLETE when something could not be classified or was not scanned."""
 import datetime
 import fnmatch
 import os
+import re
 import time
 
-from . import __version__, configs, facets, keys, lockfiles, patterns, rules, runtimes, snapshot
+from . import __version__, configs, facets, k8s, keys, lockfiles, patterns, pylocks, rules, runtimes, signing, snapshot
 
 MAX_BYTES = 2 * 1024 * 1024
+# scan.json layout version: bump when a field changes meaning or goes away.
+SCHEMA = 1
 
 NOT_SCANNED = {
-    ".py": "Python", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".rb": "Ruby", ".cs": "C#",
+    ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".rb": "Ruby", ".cs": "C#",
     ".rs": "Rust", ".swift": "Swift", ".c": "C/C++", ".h": "C/C++", ".cc": "C/C++", ".cpp": "C/C++",
     ".hpp": "C/C++", ".scala": "Scala", ".ex": "Elixir", ".exs": "Elixir", ".dart": "Dart",
     ".m": "Objective-C", ".pl": "Perl", ".lua": "Lua", ".sh": "shell", ".bash": "shell", ".ps1": "PowerShell",
@@ -31,7 +34,7 @@ BLIND_SPOTS = (
 
 
 def _now():
-    fixed = os.environ.get("CIPHER_SWEEP_NOW")
+    fixed = os.environ.get("PQC_SWEEP_NOW")
     if fixed:
         return fixed
     return datetime.datetime.fromtimestamp(time.time(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -67,8 +70,11 @@ def classify(algo, usage=None):
 
 def _finding(rel, line, source, pid, algo, usage, evidence, token=None, **extra):
     cls, status, ref = classify(algo, usage)
+    # The key keeps the whole matched text, so two long lines that share
+    # their first 80 characters stay two findings; the evidence shown is cut.
+    evidence = re.sub(r"\s+", " ", evidence).strip()
     f = {"file": rel, "line": line, "source": source, "pattern": pid, "algorithm": algo, "usage": usage,
-         "class": cls, "status": status, "ref": ref, "evidence": evidence, "token": token,
+         "class": cls, "status": status, "ref": ref, "evidence": evidence[:80], "token": token,
          "key": "|".join((pid, rel, algo, evidence))}
     if cls in ("quantum-vulnerable",) or (cls == "review" and usage in ("signature", "key-establishment", "undetermined")
                                           and algo == "UNKNOWN-PUBLIC-KEY"):
@@ -80,6 +86,44 @@ def _finding(rel, line, source, pid, algo, usage, evidence, token=None, **extra)
         f["note"] = ("TLS 1.3 is already enabled. The quoted federal requirement is to support TLS 1.3; turning the older "
                      "versions off is a separate compatibility choice")
     f["facets"] = facets.of_finding(f)
+    return f
+
+
+_SIG_BITS = {"digitalSignature", "nonRepudiation", "keyCertSign", "cRLSign"}
+_KE_BITS = {"keyEncipherment", "keyAgreement", "dataEncipherment"}
+
+
+def _cert_key_usage(it, usage):
+    """What a certificate's own key is for: a CA key signs certificates;
+    otherwise keyUsage decides; without keyUsage it stays what the key type
+    says (often undetermined)."""
+    ku = set(it.get("key_usage") or [])
+    if it.get("role") in ("CA", "possible root") or "keyCertSign" in ku:
+        return "signature"
+    if ku:
+        s, e = bool(ku & _SIG_BITS), bool(ku & _KE_BITS)
+        if s != e:
+            return "signature" if s else "key-establishment"
+        return "undetermined"
+    return usage
+
+
+def _issuer_signature(rel, it):
+    """The signature the issuer put on the certificate, classified on its own:
+    an ML-DSA key in a certificate signed with RSA still depends on RSA. A weak
+    hash in that signature (SHA-1, MD5, SHA-224) sets the class."""
+    name = "%s%s" % (it["sig_algo"], ("-" + it["sig_hash"]) if it.get("sig_hash") else "")
+    extra = {"sig_algo": it["sig_algo"], "role": it.get("role")}
+    if it.get("sig_hash"):
+        extra["sig_hash"] = it["sig_hash"]
+    if it.get("sig_params"):
+        extra["params"] = it["sig_params"]
+    f = _finding(rel, it["line"], "certificate", "cert-issuer-signature", it["sig_algo"], "signature",
+                 "CERTIFICATE signed by its issuer with %s" % name, name, **extra)
+    if it.get("sig_hash") in ("SHA-1", "MD5", "SHA-224"):
+        cls, status, ref = classify(it["sig_hash"], "signature")
+        f.update({"class": cls, "status": "%s (signature hash %s)" % (status, it["sig_hash"]), "ref": ref})
+        f.pop("deadlines", None)
     return f
 
 
@@ -98,26 +142,31 @@ def _key_findings(rel, items):
         elif k in ("certificate", "public-key", "ssh-public-key"):
             key = it["key"]
             algo, usage = key["algo"], key["usage"]
-            if k == "certificate" and algo == "EC":
-                algo, usage = "ECDSA", "signature"
-            if k == "certificate" and algo == "RSA":
-                usage = "signature"
+            if k == "certificate":
+                usage = _cert_key_usage(it, usage)
+                if algo == "EC" and usage != "undetermined":
+                    algo = "ECDSA" if usage == "signature" else "ECDH"
             desc = [algo]
             if key.get("bits"):
                 desc.append("%d-bit" % key["bits"])
             if key.get("curve"):
                 desc.append(key["curve"])
-            extra = {k2: key[k2] for k2 in ("bits", "curve", "type") if key.get(k2)}
+            extra = {k2: key[k2] for k2 in ("bits", "curve", "type", "params") if key.get(k2)}
             if k == "certificate":
+                extra.update({k2: it[k2] for k2 in ("role", "key_usage", "eku", "self_issued") if it.get(k2) is not None})
                 extra["not_after"] = it.get("not_after")
                 extra["signed_with"] = "%s%s" % (it["sig_algo"], ("-" + it["sig_hash"]) if it.get("sig_hash") else "")
                 extra["sig_algo"] = it["sig_algo"]
                 if it.get("sig_hash"):
                     extra["sig_hash"] = it["sig_hash"]
+                desc.append(it["role"])
                 desc.append("signed with " + extra["signed_with"])
                 if it.get("not_after"):
                     desc.append("expires " + it["not_after"])
             label = {"certificate": "CERTIFICATE", "public-key": "PUBLIC KEY", "ssh-public-key": "SSH public key"}[k]
+            if k == "ssh-public-key" and re.match(r"ssh_host_\w+_key\.pub$", os.path.basename(rel)):
+                label = "SSH host key"
+                extra["role"] = "SSH host key"
             f = _finding(rel, it["line"], k, "pem-" + k, algo, usage, "%s (%s)" % (label, ", ".join(desc)),
                          key.get("curve") or key.get("type") or key["algo"], **extra)
             na = extra.get("not_after") or ""
@@ -127,9 +176,8 @@ def _key_findings(rel, items):
                 elif int(na[:4]) > 2030:
                     f["note"] = "Valid until %s, after NIST deprecates quantum-vulnerable signatures (after 2030, IR 8547 Table 2)" % na
             out.append(f)
-            if k == "certificate" and it.get("sig_hash") in ("SHA-1", "MD5", "SHA-224"):
-                out.append(_finding(rel, it["line"], k, "cert-signature-hash", it["sig_hash"], "signature",
-                                    "CERTIFICATE signed with %s-%s" % (it["sig_algo"], it["sig_hash"]), it["sig_hash"]))
+            if k == "certificate":
+                out.append(_issuer_signature(rel, it))
         elif k == "unparsed-pem":
             out.append(_finding(rel, it["line"], "pem", "pem-unparsed", "unrecognized:" + it["label"], "undetermined",
                                 "%s (could not be parsed)" % it["label"]))
@@ -139,15 +187,23 @@ def _key_findings(rel, items):
 def _dependencies(repo, files, exclude=()):
     """Lockfiles among the project's own files: git-ignored directories
     (vendor/, web/core/ in a Composer-built Drupal site) are not the team's
-    project, the same rule the code scan uses."""
+    project, the same rule the code scan uses. -> (deps, problems, notes)."""
     pkgs = rules.load()["packages"]
     own = set(files)
     locks, not_checked = lockfiles.discover(repo)
-    locks = [lk for lk in locks if lk["path"] in own and not excluded(lk["path"], exclude)]
+    locks = [lk for lk in locks + pylocks.discover(files) if lk["path"] in own and not excluded(lk["path"], exclude)]
     not_checked = [nc for nc in not_checked if nc["path"] in own and not excluded(nc["path"], exclude)]
-    deps, problems = [], []
-    for lk in locks:
-        table = pkgs["composer"] if lk["manager"] == "composer" else pkgs["npm"]
+    deps, problems, notes = [], [], []
+    listed = {lk["path"] for lk in locks}
+    queue = list(locks)
+    done = set()
+    while queue:
+        lk = queue.pop(0)
+        if lk["path"] in done:
+            continue
+        done.add(lk["path"])
+        table = pkgs["composer"] if lk["manager"] == "composer" else \
+            pkgs["pypi"] if lk["manager"] in pylocks.MANAGERS else pkgs["npm"]
         manifest = None
         if lk["manifest"]:
             try:
@@ -156,10 +212,25 @@ def _dependencies(repo, files, exclude=()):
                 manifest = None
         try:
             with open(os.path.join(repo, lk["path"]), "rb") as f:
-                entries = lockfiles.parse(lk["manager"], f.read(), manifest)
-        except (lockfiles.LockfileError, OSError) as e:
+                content = f.read()
+            if lk["manager"] in pylocks.MANAGERS:
+                entries, includes, unpinned = pylocks.parse(lk["manager"], content)
+            else:
+                entries, includes, unpinned = lockfiles.parse(lk["manager"], content, manifest), [], 0
+        except (lockfiles.LockfileError, pylocks.LockfileError, OSError) as e:
             problems.append("%s: %s" % (lk["path"], e))
             continue
+        for inc in includes:
+            target = os.path.normpath(os.path.join(os.path.dirname(lk["path"]), inc)).replace(os.sep, "/")
+            if target.startswith("../") or os.path.isabs(inc) or target not in own:
+                problems.append("%s: includes %s, which is not a file of this project" % (lk["path"], inc))
+            elif excluded(target, exclude):
+                continue  # skipped at the user's request, like a lockfile matching --exclude
+            elif target not in listed:
+                queue.append({"path": target, "manager": "pip", "manifest": None})
+        if unpinned:
+            notes.append("%s: %d requirement(s) without an exact version: what they install, and the libraries they "
+                         "pull in, are decided at install time and are not listed here" % (lk["path"], unpinned))
         seen = set()
         for e in entries:
             if e["name"] in table and (e["name"], e["version"]) not in seen:
@@ -169,28 +240,71 @@ def _dependencies(repo, files, exclude=()):
     for nc in not_checked:
         problems.append("%s: no lockfile, so the cryptography libraries it pulls in are unknown" % nc["path"])
     deps.sort(key=lambda d: (d["lockfile"], not d["direct"], d["name"]))
-    return deps, problems
+    return deps, problems, notes
 
 
 def excluded(rel, patterns_):
     return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(rel, p.rstrip("/") + "/*") for p in patterns_)
 
 
-def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
-    all_files = snapshot.project_files(repo)
-    files = [f for f in all_files if not excluded(f, exclude)]
-    n_excluded = len(all_files) - len(files)
-    findings, incomplete, warnings = [], [], []
-    scanned = {"js": 0, "php": 0, "config": 0, "keys": 0}
+class DiskSource:
+    """The project as it is on disk."""
+
+    def __init__(self, repo):
+        self.repo = repo
+
+    def islink(self, rel):
+        return os.path.islink(os.path.join(self.repo, rel))
+
+    def isfile(self, rel):
+        return os.path.isfile(os.path.join(self.repo, rel))
+
+    def read(self, rel):
+        return _read(os.path.join(self.repo, rel))
+
+
+def _seven(hit):
+    """Config scanners return (pid, line, algo, usage, evidence, token[, extra])."""
+    return hit if len(hit) == 7 else tuple(hit) + ({},)
+
+
+def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
+    """HAProxy, Envoy, Kubernetes and Terraform TLS settings, and KMS key specs.
+    unresolved collects (file, line, reason) for settings whose values are unknown."""
+    hits = []
+    if is_haproxy:
+        hits += configs.scan_haproxy(text)
+    if ext in (".yml", ".yaml", ".json"):
+        if configs.is_envoy(text):
+            hits += configs.scan_envoy(text)
+        if configs.is_ingress_nginx(text):
+            hits += configs.scan_ingress_nginx(text)
+        if ext != ".json" and re.search(r"^kind[ \t]*:", text, re.M):
+            k_hits, uncovered = k8s.scan(text)
+            hits += k_hits
+            unresolved.extend((rel, line, reason) for line, reason in uncovered)
+    if is_tf:
+        tf, names = configs.scan_terraform(text)
+        hits += tf
+        unresolved.extend((rel, line, "TLS policy \"%s\" is not one pqc-sweep recognises, or is set by an expression it "
+                                      "does not follow: its versions and groups are unknown" % name) for line, name in names)
+    return hits
+
+
+def scan_files(source, files):
+    """The per-file part of a scan, over any source of files (the working
+    tree, or a git revision for `scan --base`)."""
+    findings, warnings, signing_items, unresolved = [], [], [], []
+    scanned = {"js": 0, "php": 0, "py": 0, "config": 0, "keys": 0}
     not_scanned, skipped = {}, []
     for rel in files:
-        path = os.path.join(repo, rel)
         low = rel.lower()
-        if os.path.islink(path):
-            if patterns.lang_of(rel) or configs.is_config(rel) or low.endswith((".pem", ".crt", ".cer", ".key", ".pub")):
+        if source.islink(rel):
+            if patterns.lang_of(rel) or configs.is_config(rel) or configs.is_ssh_config(rel) or configs.is_haproxy(rel) or \
+                    low.endswith((".pem", ".crt", ".cer", ".key", ".pub", ".tf", ".yml", ".yaml", ".json")):
                 skipped.append({"path": rel, "reason": "symlink, not followed"})
             continue
-        if not os.path.isfile(path):
+        if not source.isfile(rel):
             continue
         ext = os.path.splitext(low)[1]
         if low.endswith(keys.BINARY_STORES):
@@ -205,15 +319,26 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
         lang = patterns.lang_of(rel)
         is_conf = configs.is_config(rel)
         is_caddy = os.path.basename(low) == "caddyfile"
+        is_ssh = configs.is_ssh_config(rel)
+        if pylocks.manager(os.path.basename(rel)):
+            continue  # read as a lockfile (see _dependencies)
+        if configs.is_ipsec(rel):
+            # Never read: ipsec.secrets holds keys, and IPsec proposals are not parsed.
+            skipped.append({"path": rel, "reason": "IPsec configuration, not scanned"})
+            continue
+        is_haproxy = configs.is_haproxy(rel)
+        is_tf = ext == ".tf"
         might_key = ext in (".pem", ".crt", ".cer", ".key", ".pub", ".cert", ".csr") or lang or is_conf or \
             os.path.basename(low) in ("authorized_keys", "authorized_keys2")
-        if not (lang or is_conf or is_caddy or might_key or ext in ("", ".txt", ".env", ".yml", ".yaml", ".json")):
+        if not (lang or is_conf or is_caddy or is_ssh or is_haproxy or is_tf or might_key or
+                ext in ("", ".txt", ".env", ".yml", ".yaml", ".json")):
             continue
-        text, err = _read(path)
+        text, err = source.read(rel)
         if text is None:
-            if lang or is_conf or is_caddy or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
+            if lang or is_conf or is_caddy or is_ssh or is_haproxy or is_tf or ext in (".pem", ".crt", ".cer", ".key", ".pub"):
                 skipped.append({"path": rel, "reason": "binary content, not scanned" if err == "binary" else err})
             continue
+        signing_items.extend(signing.scan_text(rel, text, is_ssh and configs.is_ssh_server_config(rel)))
         if lang:
             scanned[lang] += 1
             hits, warning = patterns.scan_text(text, lang)
@@ -224,17 +349,36 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
         if is_conf or is_caddy:
             scanned["config"] += 1
             hits = configs.scan_caddy(text) if is_caddy else configs.scan_text(text)
-            for pid, line, algo, usage, ev, tok in hits:
-                findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+            for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
+                findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
+        for pid, line, algo, usage, ev, tok, extra in map(_seven, _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved)):
+            findings.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok,
+                                     **extra))
+        if is_ssh:
+            scanned["config"] += 0 if (is_conf or is_caddy) else 1
+            for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
+                findings.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok, **extra))
         if "-----BEGIN " in text or ext == ".pub" or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             items = keys.scan_text(text)
             if items:
                 scanned["keys"] += 1
                 findings.extend(_key_findings(rel, items))
 
-    deps, dep_problems = _dependencies(repo, files, exclude)
+    for rel, line, reason in unresolved:
+        skipped.append({"path": "%s:%d" % (rel, line), "reason": reason})
+    return findings, warnings, signing_items, scanned, not_scanned, skipped
+
+
+def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd=None, python_cmd=None):
+    all_files = snapshot.project_files(repo)
+    files = [f for f in all_files if not excluded(f, exclude)]
+    n_excluded = len(all_files) - len(files)
+    incomplete = []
+    findings, warnings, signing_items, scanned, not_scanned, skipped = scan_files(DiskSource(repo), files)
+
+    deps, dep_problems, dep_notes = _dependencies(repo, files, exclude)
     decl = runtimes.declared(repo, files)
-    probes = runtimes.probe(node_cmd, php_cmd, openssl_cmd)
+    probes = runtimes.probe(node_cmd, php_cmd, openssl_cmd, ssh_cmd, python_cmd)
 
     dynamic = [f for f in findings if f["algorithm"] == "dynamic"]
     if dynamic:
@@ -265,12 +409,13 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
         f["id"] = "I%d" % i
 
     return {
-        "tool": "cipher-sweep", "version": __version__, "repo": repo, "generated_at": _now(),
+        "tool": "pqc-sweep", "version": __version__, "schema": SCHEMA, "repo": repo, "generated_at": _now(),
         "status": "INCOMPLETE" if incomplete else "COMPLETE", "incomplete": incomplete,
-        "coverage": {"scanned": scanned, "not_scanned": not_scanned, "skipped": skipped, "excluded": list(exclude)},
-        "findings": attention, "inventory": inventory, "dependencies": deps,
+        "coverage": {"scanned": scanned, "not_scanned": not_scanned, "skipped": skipped, "excluded": list(exclude),
+                     "lockfile_problems": dep_problems, "warnings": warnings},
+        "findings": attention, "inventory": inventory, "dependencies": deps, "signing": signing_items,
         "runtimes": {"declared": decl, "probes": probes},
-        "blind_spots": list(BLIND_SPOTS) + (["%d file(s) skipped at your request (--exclude %s)" % (n_excluded, " ".join(exclude))]
+        "blind_spots": list(BLIND_SPOTS) + dep_notes + (["%d file(s) skipped at your request (--exclude %s)" % (n_excluded, " ".join(exclude))]
                                             if n_excluded else []),
         "sources": rules.load()["sources"],
     }
@@ -296,11 +441,19 @@ def rescan_files(repo, rels, with_warnings=False):
             for pid, line, algo, usage, ev, tok in hits:
                 out.append(_finding(rel, line, lang, pid, algo, usage, ev, tok))
         if configs.is_config(rel) and os.path.basename(rel.lower()) != "caddyfile":
-            for pid, line, algo, usage, ev, tok in configs.scan_text(text):
-                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+            for pid, line, algo, usage, ev, tok, extra in map(_seven, configs.scan_text(text)):
+                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
         if os.path.basename(rel.lower()) == "caddyfile":
-            for pid, line, algo, usage, ev, tok in configs.scan_caddy(text):
-                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok))
+            for pid, line, algo, usage, ev, tok, extra in map(_seven, configs.scan_caddy(text)):
+                out.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
+        if configs.is_ssh_config(rel):
+            for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
+                out.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok, **extra))
+        ext = os.path.splitext(rel.lower())[1]
+        hits = _other_configs(rel, ext, text, configs.is_haproxy(rel), ext == ".tf", [])
+        for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
+            out.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok,
+                                **extra))
         low = rel.lower()
         if "-----BEGIN " in text or low.endswith(".pub") or os.path.basename(low) in ("authorized_keys", "authorized_keys2"):
             out.extend(_key_findings(rel, keys.scan_text(text)))
@@ -325,7 +478,8 @@ def _canonical(term):
     if up == "HMAC":  # every HMAC rule, so a new one can never be missed
         out |= {a for a in rules.load()["algorithms"] if a.startswith("HMAC-")}
     out |= {a for a in rules.load()["algorithms"] if a.upper() == up}
-    for fn in (rules.hash_algo, rules.cipher_algo, rules.group_algo):
+    for fn in (rules.hash_algo, rules.cipher_algo, rules.group_algo, rules.ssh_kex_algo, rules.ssh_sig_algo,
+               rules.ssh_cipher_algo, rules.ssh_mac_algo):
         a = fn(term)
         if a:
             out.add(a)

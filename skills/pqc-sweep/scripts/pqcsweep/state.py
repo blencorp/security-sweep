@@ -1,5 +1,5 @@
 """Where run output lives. Never inside the user's project: by default
-~/.cipher-sweep/<project>-<hash>/, or CIPHER_SWEEP_HOME, or --out."""
+~/.pqc-sweep/<project>-<hash>/, or PQC_SWEEP_HOME, or --out."""
 
 import hashlib
 import json
@@ -8,7 +8,7 @@ import tempfile
 
 
 def base_dir():
-    return os.environ.get("CIPHER_SWEEP_HOME") or os.path.join(os.path.expanduser("~"), ".cipher-sweep")
+    return os.environ.get("PQC_SWEEP_HOME") or os.path.join(os.path.expanduser("~"), ".pqc-sweep")
 
 
 def run_dir(repo, out=None):
