@@ -589,11 +589,15 @@ def _rule(kind, m, p):
 # Patterns whose match spans the call's leading arguments (to reach the
 # algorithm literal). Their arguments may hold a secret (a literal password)
 # or another call that is a finding of its own.
-_NESTED = ("node-kdf-hash", "php-digest", "php-cipher", "php-cipher-dynamic")
+_NESTED = ("node-kdf-hash", "php-digest", "php-cipher", "php-cipher-dynamic", "py-hmac")
 
 
 def _evidence(p, m):
     ev = re.sub(r"\s+", " ", m.group(0)).strip()
+    if p["id"] == "py-hmac":
+        # Never the key argument: only the call and the digest.
+        digest = ("hashlib." + m.group(1)) if m.group(1) else "%s%s%s" % (m.group(2), m.group(3), m.group(2))
+        return "%s(..., %s)" % (ev.split("(", 1)[0], digest)
     if p["id"] in _NESTED and p["group"]:
         head, _, rest = ev.partition("(")
         cut = m.start(p["group"]) - m.start()

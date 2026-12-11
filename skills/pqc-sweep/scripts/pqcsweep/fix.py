@@ -258,10 +258,11 @@ def _directive_specs(repo, rec, keyword):
             text = fh.read()
     except OSError:
         return None
+    # The directive on the finding's own line: another block's directive a
+    # few lines away is not this one.
     out = []
     for m in configs._SSH_LIST.finditer(text):
-        x = {"file": f["file"], "line": text.count("\n", 0, m.start()) + 1}
-        if m.group(1).lower() == keyword.lower() and _near(rec, x, repo):
+        if m.group(1).lower() == keyword.lower() and text.count("\n", 0, m.start()) + 1 == f["line"]:
             out.append(m.group(2).strip('"'))
     return out
 
@@ -297,8 +298,8 @@ def _exclusions_kept(repo, rec):
         return False
     for m in configs._SSH_LIST.finditer(text):
         spec = m.group(2).strip('"')
-        x = {"file": f["file"], "line": text.count("\n", 0, m.start()) + 1}
-        if m.group(1).lower() == "kexalgorithms" and spec.startswith("-") and _near(rec, x, repo):
+        if m.group(1).lower() == "kexalgorithms" and spec.startswith("-") and \
+                text.count("\n", 0, m.start()) + 1 == f["line"]:
             if {n.lower() for n in spec[1:].split(",") if n} == kept:
                 return True
     return False

@@ -254,6 +254,7 @@ SSH_SIG = {
     "ecdsa-sha2-nistp521-cert-v01@openssh.com": ("ECDSA", False),
     "sk-ecdsa-sha2-nistp256@openssh.com": ("ECDSA", False), "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com": ("ECDSA", False),
     "webauthn-sk-ecdsa-sha2-nistp256@openssh.com": ("ECDSA", False),
+    "webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com": ("ECDSA", False),
     "ssh-rsa": ("RSA", True), "ssh-rsa-cert-v01@openssh.com": ("RSA", True),
     "rsa-sha2-256": ("RSA", False), "rsa-sha2-512": ("RSA", False),
     "rsa-sha2-256-cert-v01@openssh.com": ("RSA", False), "rsa-sha2-512-cert-v01@openssh.com": ("RSA", False),

@@ -25,6 +25,7 @@ from collections import Counter
 from . import inventory, lockfiles, rules
 
 PQ_CLASSES = ("hybrid", "post-quantum")
+LOCKFILE_NAMES = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "composer.lock")
 
 
 class GitSource:
@@ -218,9 +219,17 @@ def compare(base, head, strict_incomplete=False):
     # read fully is a coverage regression; one that was already like that is not.
     for problem in head["coverage"].get("lockfile_problems", []):
         rel = problem.split(":", 1)[0]
-        if _changed(base, rel):
-            regressions.append({"kind": "not inspected", "file": rel, "evidence": problem.split(": ", 1)[-1], "line": 0,
-                                "algorithm": "-", "class": "-", "usage": "-", "pattern": "-", "count": 1})
+        if "no lockfile" in problem:
+            # A manifest without a lockfile is a regression only when it is new,
+            # or when its lockfile was there at the base revision.
+            folder = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
+            had_lock = any(folder + n in base.get("blobs", {}) for n in LOCKFILE_NAMES)
+            if rel in base.get("blobs", {}) and not had_lock:
+                continue
+        elif not _changed(base, rel):
+            continue
+        regressions.append({"kind": "not inspected", "file": rel, "evidence": problem.split(": ", 1)[-1], "line": 0,
+                            "algorithm": "-", "class": "-", "usage": "-", "pattern": "-", "count": 1})
     for w in head["coverage"].get("warnings", []):
         if _changed(base, w.split(":", 1)[0]):
             warnings.append(w)

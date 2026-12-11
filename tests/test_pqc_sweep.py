@@ -1517,13 +1517,19 @@ class SshPhase0Test(unittest.TestCase):
 
 def _make_cert(tmp, key_args, ext, issuer=None):
     """A real certificate made with the openssl CLI (key, then cert)."""
-    key = os.path.join(tmp, "k%d.pem" % len(os.listdir(tmp)))
+    key = os.path.join(tmp, "k%d.pem" % len([n for n in os.listdir(tmp) if n.endswith(".pem")]))
     subprocess.run(["openssl", "genpkey", "-out", key] + key_args, check=True, capture_output=True)
     crt = key + ".crt"
-    cmd = ["openssl", "req", "-new", "-x509", "-key", key, "-subj", "/CN=t", "-days", "30", "-out", crt]
+    # A minimal config, so the system openssl.cnf adds no extensions of its own
+    # (distributions differ); the test sets every extension it needs.
+    cnf = os.path.join(tmp, "min.cnf")
+    with open(cnf, "w") as fh:
+        fh.write("[req]\ndistinguished_name = dn\n[dn]\n")
+    cmd = ["openssl", "req", "-config", cnf, "-new", "-x509", "-key", key, "-subj", "/CN=t", "-days", "30", "-out", crt]
     if issuer:
         csr = key + ".csr"
-        subprocess.run(["openssl", "req", "-new", "-key", key, "-subj", "/CN=leaf", "-out", csr], check=True, capture_output=True)
+        subprocess.run(["openssl", "req", "-config", cnf, "-new", "-key", key, "-subj", "/CN=leaf", "-out", csr],
+                       check=True, capture_output=True)
         extf = key + ".ext"
         with open(extf, "w") as fh:
             fh.write("\n".join(ext) + "\n")
@@ -2009,6 +2015,24 @@ class BuildReviewTest(unittest.TestCase):
         self.assertIn("Python dependency lockfile", reasons)
 
 
+class AdvisorReviewTest(unittest.TestCase):
+    def test_hmac_key_never_in_evidence_and_nested_hash_found(self):
+        hits = patterns.scan_text("hmac.new(b'hunter2-secret', m, hashlib.sha1)\n", "py")[0]
+        self.assertEqual(hits[0][4], "hmac.new(..., hashlib.sha1)")
+        e = SshConfigTest._project(self, {"a.py": "hmac.new(b'hunter2-secret', m, hashlib.sha1)\n"})
+        _, scan = e.json("scan", "--repo", e.repo)
+        self.assertNotIn("hunter2", json.dumps(scan))
+        hits = patterns.scan_text("hmac.new(hashlib.md5(k).digest(), m, hashlib.sha256)\n", "py")[0]
+        self.assertEqual(sorted(h[2] for h in hits), ["HMAC-SHA-2", "MD5"])
+
+    def test_member_removal_next_to_another_block(self):
+        conf = "MACs hmac-sha2-256,hmac-sha1\nMatch User x\n  MACs hmac-md5\n"
+        e = SshConfigTest._project(self, {"etc/ssh/sshd_config": conf}, PROBE_SSH_MLKEM)
+        st = BuildReviewTest._fix(self, e, lambda f: f["pattern"] == "ssh-member" and f["line"] == 1, conf,
+                                  "MACs hmac-sha2-256\nMatch User x\n  MACs hmac-md5\n")
+        self.assertEqual(st, "migrated")
+
+
 @unittest.skipUnless(shutil.which("git"), "git not on PATH")
 class GuardReviewTest(unittest.TestCase):
     def _repo(self, files):
@@ -2034,6 +2058,20 @@ class GuardReviewTest(unittest.TestCase):
     def test_a_lockfile_the_change_breaks_is_a_regression(self):
         e = self._repo({"package.json": '{"name": "x"}', "package-lock.json": '{"name": "x", "lockfileVersion": 3, "packages": {}}'})
         GuardTest._write(self, e, "package-lock.json", "{bad")
+        code, cmp = self._guard(e)
+        self.assertEqual(code, 1, cmp)
+
+    def test_editing_a_manifest_that_never_had_a_lockfile_is_not_a_regression(self):
+        e = self._repo({"package.json": '{"name": "x", "dependencies": {"node-forge": "^1.3.1"}}'})
+        GuardTest._write(self, e, "package.json", '{"name": "x", "version": "2", "dependencies": {"node-forge": "^1.3.1"}}')
+        code, cmp = self._guard(e)
+        self.assertEqual((code, cmp["regressions"]), (0, []))
+
+    def test_deleting_a_lockfile_is_a_regression(self):
+        e = self._repo({"package.json": '{"name": "x", "dependencies": {"node-forge": "^1.3.1"}}',
+                        "package-lock.json": '{"name": "x", "lockfileVersion": 3, "packages": {"": {"dependencies": '
+                                             '{"node-forge": "^1.3.1"}}, "node_modules/node-forge": {"version": "1.3.1"}}}'})
+        os.remove(os.path.join(e.repo, "package-lock.json"))
         code, cmp = self._guard(e)
         self.assertEqual(code, 1, cmp)
 
