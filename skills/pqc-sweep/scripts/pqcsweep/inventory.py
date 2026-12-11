@@ -12,7 +12,7 @@ import os
 import re
 import time
 
-from . import __version__, configs, facets, keys, lockfiles, patterns, rules, runtimes, signing, snapshot
+from . import __version__, configs, facets, k8s, keys, lockfiles, patterns, pylocks, rules, runtimes, signing, snapshot
 
 MAX_BYTES = 2 * 1024 * 1024
 # scan.json layout version: bump when a field changes meaning or goes away.
@@ -187,15 +187,23 @@ def _key_findings(rel, items):
 def _dependencies(repo, files, exclude=()):
     """Lockfiles among the project's own files: git-ignored directories
     (vendor/, web/core/ in a Composer-built Drupal site) are not the team's
-    project, the same rule the code scan uses."""
+    project, the same rule the code scan uses. -> (deps, problems, notes)."""
     pkgs = rules.load()["packages"]
     own = set(files)
     locks, not_checked = lockfiles.discover(repo)
-    locks = [lk for lk in locks if lk["path"] in own and not excluded(lk["path"], exclude)]
+    locks = [lk for lk in locks + pylocks.discover(files) if lk["path"] in own and not excluded(lk["path"], exclude)]
     not_checked = [nc for nc in not_checked if nc["path"] in own and not excluded(nc["path"], exclude)]
-    deps, problems = [], []
-    for lk in locks:
-        table = pkgs["composer"] if lk["manager"] == "composer" else pkgs["npm"]
+    deps, problems, notes = [], [], []
+    listed = {lk["path"] for lk in locks}
+    queue = list(locks)
+    done = set()
+    while queue:
+        lk = queue.pop(0)
+        if lk["path"] in done:
+            continue
+        done.add(lk["path"])
+        table = pkgs["composer"] if lk["manager"] == "composer" else \
+            pkgs["pypi"] if lk["manager"] in pylocks.MANAGERS else pkgs["npm"]
         manifest = None
         if lk["manifest"]:
             try:
@@ -204,10 +212,23 @@ def _dependencies(repo, files, exclude=()):
                 manifest = None
         try:
             with open(os.path.join(repo, lk["path"]), "rb") as f:
-                entries = lockfiles.parse(lk["manager"], f.read(), manifest)
-        except (lockfiles.LockfileError, OSError) as e:
+                content = f.read()
+            if lk["manager"] in pylocks.MANAGERS:
+                entries, includes, unpinned = pylocks.parse(lk["manager"], content)
+            else:
+                entries, includes, unpinned = lockfiles.parse(lk["manager"], content, manifest), [], 0
+        except (lockfiles.LockfileError, pylocks.LockfileError, OSError) as e:
             problems.append("%s: %s" % (lk["path"], e))
             continue
+        for inc in includes:
+            target = os.path.normpath(os.path.join(os.path.dirname(lk["path"]), inc)).replace(os.sep, "/")
+            if target.startswith("../") or os.path.isabs(inc) or target not in own:
+                problems.append("%s: includes %s, which is not a file of this project" % (lk["path"], inc))
+            elif target not in listed:
+                queue.append({"path": target, "manager": "pip", "manifest": None})
+        if unpinned:
+            notes.append("%s: %d requirement(s) without an exact version: what they install, and the libraries they "
+                         "pull in, are decided at install time and are not listed here" % (lk["path"], unpinned))
         seen = set()
         for e in entries:
             if e["name"] in table and (e["name"], e["version"]) not in seen:
@@ -217,7 +238,7 @@ def _dependencies(repo, files, exclude=()):
     for nc in not_checked:
         problems.append("%s: no lockfile, so the cryptography libraries it pulls in are unknown" % nc["path"])
     deps.sort(key=lambda d: (d["lockfile"], not d["direct"], d["name"]))
-    return deps, problems
+    return deps, problems, notes
 
 
 def excluded(rel, patterns_):
@@ -245,8 +266,14 @@ def _seven(hit):
     return hit if len(hit) == 7 else tuple(hit) + ({},)
 
 
-def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
-    """HAProxy, Envoy, ingress-nginx and Terraform TLS settings, and KMS key specs."""
+def _new_project():
+    return {"k8s_objects": [], "k8s": {"controllers": set(), "frontendconfigs": {}, "classes": {}},
+            "tf_deferred": [], "tf_index": {"vars": {}, "gcp_ssl": set(), "gcp_names": set()}}
+
+
+def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved, project):
+    """HAProxy, Envoy, Kubernetes and Terraform TLS settings, and KMS key specs.
+    project collects what the cross-file pass in scan_files needs."""
     hits = []
     if is_haproxy:
         hits += configs.scan_haproxy(text)
@@ -255,12 +282,20 @@ def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
             hits += configs.scan_envoy(text)
         if configs.is_ingress_nginx(text):
             hits += configs.scan_ingress_nginx(text)
-        elif configs.is_k8s_tls_manifest(text):
-            unresolved.append((rel, 0, "Kubernetes Ingress/Gateway TLS: versions and groups are set in the controller"))
+        if ext != ".json" and re.search(r"^kind[ \t]*:", text, re.M):
+            k_hits, objects, settings = k8s.scan(text)
+            hits += k_hits
+            project["k8s_objects"].extend(dict(o, file=rel) for o in objects)
+            for k in ("controllers",):
+                project["k8s"][k] |= settings[k]
+            for k in ("frontendconfigs", "classes"):
+                project["k8s"][k].update(settings[k])
     if is_tf:
-        tf, names = configs.scan_terraform(text)
+        tf, names, deferred = configs.scan_terraform(text)
         hits += tf
         unresolved.extend((rel, line, name) for line, name in names)
+        project["tf_deferred"].extend((rel, d) for d in deferred)
+        configs.terraform_index(text, project["tf_index"])
     return hits
 
 
@@ -268,6 +303,7 @@ def scan_files(source, files):
     """The per-file part of a scan, over any source of files (the working
     tree, or a git revision for `scan --base`)."""
     findings, warnings, signing_items, unresolved = [], [], [], []
+    project = _new_project()
     scanned = {"js": 0, "php": 0, "py": 0, "config": 0, "keys": 0}
     not_scanned, skipped = {}, []
     for rel in files:
@@ -293,11 +329,8 @@ def scan_files(source, files):
         is_conf = configs.is_config(rel)
         is_caddy = os.path.basename(low) == "caddyfile"
         is_ssh = configs.is_ssh_config(rel)
-        base_low = os.path.basename(low)
-        if base_low in ("requirements.txt", "poetry.lock", "pipfile.lock", "uv.lock", "pdm.lock") or \
-                re.match(r"requirements[-_.][\w.-]*\.txt$", base_low):
-            skipped.append({"path": rel, "reason": "Python dependency lockfile, not read (libraries it pulls in are unknown)"})
-            continue
+        if pylocks.manager(os.path.basename(rel)):
+            continue  # read as a lockfile (see _dependencies)
         if configs.is_ipsec(rel):
             # Never read: ipsec.secrets holds keys, and IPsec proposals are not parsed.
             skipped.append({"path": rel, "reason": "IPsec configuration, not scanned"})
@@ -327,7 +360,8 @@ def scan_files(source, files):
             hits = configs.scan_caddy(text) if is_caddy else configs.scan_text(text)
             for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
                 findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
-        for pid, line, algo, usage, ev, tok, extra in map(_seven, _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved)):
+        for pid, line, algo, usage, ev, tok, extra in map(_seven, _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved,
+                                                                                 project)):
             findings.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok,
                                      **extra))
         if is_ssh:
@@ -340,12 +374,26 @@ def scan_files(source, files):
                 scanned["keys"] += 1
                 findings.extend(_key_findings(rel, items))
 
+    # Cross-file: Terraform variables and policy references, and which
+    # Kubernetes controllers have their TLS settings in the project.
+    for rel in files:
+        if rel.lower().endswith((".tfvars",)) and not source.islink(rel) and source.isfile(rel):
+            text, _ = source.read(rel)
+            if text is not None:
+                configs.tfvars_index(text, project["tf_index"])
+    for rel, d in project["tf_deferred"]:
+        hits, name = configs.resolve_terraform(d, project["tf_index"])
+        for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
+            findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
+        if name:
+            unresolved.append((rel, d[0], name))
+    for o in project["k8s_objects"]:
+        for line, reason in k8s.uncovered([o], project["k8s"], project["tf_index"]["gcp_names"]):
+            skipped.append({"path": "%s:%d" % (o["file"], line), "reason": reason})
     for rel, line, name in unresolved:
-        if name.startswith("Kubernetes"):
-            skipped.append({"path": rel, "reason": name + ", not read here"})
-        else:
-            skipped.append({"path": "%s:%d" % (rel, line),
-                            "reason": "named TLS policy \"%s\": its versions and groups are set by the provider, not here" % name})
+        skipped.append({"path": "%s:%d" % (rel, line),
+                        "reason": "TLS policy \"%s\" is not a policy pqc-sweep lists, or is not set in this project: its "
+                                  "versions and groups are unknown" % name})
     return findings, warnings, signing_items, scanned, not_scanned, skipped
 
 
@@ -356,7 +404,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
     incomplete = []
     findings, warnings, signing_items, scanned, not_scanned, skipped = scan_files(DiskSource(repo), files)
 
-    deps, dep_problems = _dependencies(repo, files, exclude)
+    deps, dep_problems, dep_notes = _dependencies(repo, files, exclude)
     decl = runtimes.declared(repo, files)
     probes = runtimes.probe(node_cmd, php_cmd, openssl_cmd, ssh_cmd, python_cmd)
 
@@ -395,16 +443,30 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
                      "lockfile_problems": dep_problems, "warnings": warnings},
         "findings": attention, "inventory": inventory, "dependencies": deps, "signing": signing_items,
         "runtimes": {"declared": decl, "probes": probes},
-        "blind_spots": list(BLIND_SPOTS) + (["%d file(s) skipped at your request (--exclude %s)" % (n_excluded, " ".join(exclude))]
+        "blind_spots": list(BLIND_SPOTS) + dep_notes + (["%d file(s) skipped at your request (--exclude %s)" % (n_excluded, " ".join(exclude))]
                                             if n_excluded else []),
         "sources": rules.load()["sources"],
     }
+
+
+def _tf_index(repo):
+    """Terraform variables and Google SSL policies across the project, so a
+    rescan of one file resolves its references the way the scan did."""
+    index = _new_project()["tf_index"]
+    for rel in snapshot.project_files(repo):
+        low = rel.lower()
+        if low.endswith((".tf", ".tfvars")) and not os.path.islink(os.path.join(repo, rel)):
+            text, _ = _read(os.path.join(repo, rel))
+            if text is not None:
+                (configs.terraform_index if low.endswith(".tf") else configs.tfvars_index)(text, index)
+    return index
 
 
 def rescan_files(repo, rels, with_warnings=False):
     """Findings (attention and inventory) in just these files, for check.
     With with_warnings, also returns why a file could not be fully read."""
     out, warnings = [], []
+    index = None
     for rel in rels:
         path = os.path.join(repo, rel)
         if not os.path.isfile(path):
@@ -430,8 +492,13 @@ def rescan_files(repo, rels, with_warnings=False):
             for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
                 out.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok, **extra))
         ext = os.path.splitext(rel.lower())[1]
-        for pid, line, algo, usage, ev, tok, extra in map(_seven, _other_configs(rel, ext, text, configs.is_haproxy(rel),
-                                                                                  ext == ".tf", [])):
+        project = _new_project()
+        hits = _other_configs(rel, ext, text, configs.is_haproxy(rel), ext == ".tf", [], project)
+        if project["tf_deferred"]:
+            index = index or _tf_index(repo)
+            for _, d in project["tf_deferred"]:
+                hits += configs.resolve_terraform(d, index)[0]
+        for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
             out.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok,
                                 **extra))
         low = rel.lower()

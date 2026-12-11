@@ -83,7 +83,7 @@ def scan_markdown(scan):
         out += ["## Cryptography libraries in lockfiles (context, not findings)", "", "| Package | Version | Direct | Provides | Lockfile |",
                 "| --- | --- | --- | --- | --- |"]
         for d in scan["dependencies"]:
-            out.append("| %s | %s | %s | %s | %s |" % (d["name"], d["version"], "yes" if d["direct"] else "no",
+            out.append("| %s | %s | %s | %s | %s |" % (d["name"], d["version"], "yes" if d["direct"] else "unknown" if d["direct"] is None else "no",
                                                        _md(d["provides"]), d["lockfile"]))
         out.append("")
     out += ["## Runtimes", ""]

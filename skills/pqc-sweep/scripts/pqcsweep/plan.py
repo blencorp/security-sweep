@@ -80,6 +80,10 @@ def fix_dir(run_dir, finding):
 
 def _runtime_for(f):
     if f["source"] == "config":
+        if f["pattern"].startswith("tls-policy"):
+            return "provider"
+        if f["pattern"].startswith("traefik-"):
+            return "traefik"
         return "envoy" if f["pattern"].startswith("envoy-") else "openssl"
     if f["source"] == "ssh-config":
         return "ssh"
@@ -95,6 +99,10 @@ def _readiness(rt, cap, decl, probes):
         return {"state": "unknown",
                 "detail": "Envoy uses BoringSSL, which pqc-sweep cannot probe; check that your Envoy build offers the target "
                           "group before changing it"}
+    if rt == "traefik":
+        return {"state": "unknown",
+                "detail": "Traefik uses Go's crypto/tls, which pqc-sweep cannot probe; check that your Traefik release "
+                          "offers the target group before changing it"}
     if rt == "browser":
         return {"state": "unknown", "detail": "WebCrypto support depends on the browsers you support; not probed"}
     if rt in ("openssl", "ssh"):
@@ -164,6 +172,13 @@ def plan_one(f, scan, usage=None):
             p["footprint"] = []
             return p
         route = _ssh_route(f)
+    elif f["pattern"] == "tls-policy-kex":
+        if not f.get("hybrid_example"):
+            p["status"] = "blocked"
+            p["why"] = ("%s lists no TLS policy with hybrid ML-KEM key exchange (see %s)."
+                        % (f.get("provider", "The provider"), f.get("policy_source", "sources")))
+            return p
+        route = "tls-policy-key-establishment"
     elif usage == "key-establishment" and (f["source"] == "config" or f["pattern"] in ("node-tls-groups", "py-tls-groups")):
         route = "tls-key-establishment"
     mig = rules.load()["migrations"].get(route)
@@ -182,6 +197,10 @@ def plan_one(f, scan, usage=None):
         p["target"] = "optional: allow only TLS 1.3 (TLS 1.3 is already supported)"
     if f["pattern"] in ("ssh-member", "ssh-sha1"):
         p["target"] = "remove %s from %s, changing nothing else on the line" % (f["member"], f["keyword"])
+    if f["pattern"] == "tls-policy-kex":
+        p["target"] = "%s, such as %s" % (mig["target"], f["hybrid_example"])
+        if f.get("policy_from"):
+            p["note"] = "The policy name comes from %s; change it there." % f["policy_from"]
     rt = _runtime_for(f)
     ready = _readiness(rt, cap, scan["runtimes"]["declared"], scan["runtimes"]["probes"])
     p["readiness"] = ready
@@ -243,6 +262,10 @@ def unblock(f, p):
         return "an OpenSSH release with a post-quantum signature algorithm, then new host and user keys"
     if ready == "unknown" and why.startswith("Envoy"):
         return "confirm that your Envoy build offers the hybrid group, outside pqc-sweep"
+    if ready == "unknown" and why.startswith("Traefik"):
+        return "confirm that your Traefik release offers the hybrid group, outside pqc-sweep"
+    if f.get("pattern") == "tls-policy-kex":
+        return "a %s TLS policy with hybrid ML-KEM key exchange, when the provider offers one" % f.get("provider", "provider")
     if ready == "unknown":
         m = re.search(r"--[\w-]+-cmd", why)
         return "probe the runtime production uses: scan again with %s" % (m.group(0) if m else "the matching --*-cmd")

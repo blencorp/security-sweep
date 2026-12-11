@@ -1895,9 +1895,9 @@ class OtherConfigTest(unittest.TestCase):
                                                '  minimum_protocol_version = "TLSv1.2_2021"\n}\n'
                                                'resource "aws_kms_key" "k" {\n  customer_master_key_spec = "RSA_2048"\n}\n'
                                                'resource "aws_lb_listener" "l" {\n  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-2021-06"\n}\n'})
-        self.assertEqual(self._got(scan), [("tf-kms-key", "RSA"), ("tf-tls-min", "TLS<1.3"), ("tf-tls-min", "TLS<1.3")])
-        self.assertEqual(scan["status"], "INCOMPLETE")
-        self.assertTrue(any("ELBSecurityPolicy" in r for r in scan["incomplete"]))
+        self.assertEqual(self._got(scan), [("tf-kms-key", "RSA"), ("tf-tls-min", "TLS<1.3"), ("tf-tls-min", "TLS<1.3"),
+                                           ("tls-policy", "TLS<1.3"), ("tls-policy-kex", "ECDH")])
+        self.assertEqual(scan["status"], "COMPLETE")
         e.run("scan", "--repo", e.repo)
         _, plans = e.json("plan", "--repo", e.repo)
         kms = [p for p in plans if p["algorithm"] == "RSA"][0]
@@ -2011,8 +2011,9 @@ class BuildReviewTest(unittest.TestCase):
         _, scan = e.json("scan", "--repo", e.repo)
         self.assertEqual(sorted({x["tool"] for x in scan["signing"]}), ["git signing"])
         reasons = " ".join(s["reason"] for s in scan["coverage"]["skipped"])
-        self.assertIn("Kubernetes Ingress/Gateway", reasons)
-        self.assertIn("Python dependency lockfile", reasons)
+        self.assertIn("Kubernetes Ingress", reasons)
+        self.assertNotIn("requirements.txt", reasons)
+        self.assertEqual([(d["name"], d["version"]) for d in scan["dependencies"]], [("cryptography", "44")])
 
 
 class AdvisorReviewTest(unittest.TestCase):
@@ -2191,6 +2192,168 @@ class FinalReviewTest(unittest.TestCase):
         self.assertEqual(signing.scan_text(".github/workflows/x.yml", "run: git commit -s -m x\n"), [])
         self.assertEqual(signing.scan_text(".gitconfig", "[pretty]\n  format = %h\n"), [])
         self.assertTrue(signing.scan_text(".github/workflows/x.yml", "run: git tag -s v1\n"))
+
+
+class ReadEverythingTest(unittest.TestCase):
+    """Python lockfiles, named provider TLS policies and Kubernetes
+    controller TLS settings are read, not listed as not covered."""
+
+    def _scan(self, files):
+        return OtherConfigTest._scan(self, files)
+
+    def _got(self, scan):
+        return OtherConfigTest._got(self, scan)
+
+    def _reasons(self, scan):
+        return " | ".join(s["reason"] for s in scan["coverage"]["skipped"])
+
+    def test_requirements_pins_hashes_includes_and_unpinned(self):
+        _, scan = self._scan({"requirements.txt": "# top\ncryptography==44.0.1 \\\n    --hash=sha256:aa\n"
+                                                  "PyJWT[crypto]>=2 ; python_version > '3.8'\n-r svc/base.in\n",
+                              "svc/base.in": "paramiko==3.4.0\n"})
+        self.assertEqual(sorted((d["name"], d["version"]) for d in scan["dependencies"]),
+                         [("cryptography", "44.0.1"), ("paramiko", "3.4.0"), ("pyjwt", "unpinned (>=2)")])
+        self.assertEqual(scan["status"], "COMPLETE")
+        self.assertTrue(any("requirements.txt: 1 requirement(s) without an exact version" in b for b in scan["blind_spots"]))
+
+    def test_poetry_uv_pdm_and_pipfile_locks(self):
+        toml = '[[package]]\nname = "PyNaCl"\nversion = "1.5.0"\n\n[package.dependencies]\ncffi = ">=1"\n'
+        _, scan = self._scan({"a/poetry.lock": toml, "b/uv.lock": toml, "c/pdm.lock": toml,
+                              "d/Pipfile.lock": json.dumps({"_meta": {}, "default": {"rsa": {"version": "==4.9"}},
+                                                            "develop": {}})})
+        self.assertEqual(sorted((d["lockfile"], d["name"], d["version"]) for d in scan["dependencies"]),
+                         [("a/poetry.lock", "pynacl", "1.5.0"), ("b/uv.lock", "pynacl", "1.5.0"),
+                          ("c/pdm.lock", "pynacl", "1.5.0"), ("d/Pipfile.lock", "rsa", "4.9")])
+        self.assertEqual(scan["status"], "COMPLETE")
+
+    def test_unreadable_lockfile_and_outside_include_are_incomplete(self):
+        _, scan = self._scan({"Pipfile.lock": "{bad", "requirements.txt": "-r ../../etc/reqs.txt\n"})
+        self.assertEqual(scan["status"], "INCOMPLETE")
+        text = " ".join(scan["incomplete"])
+        self.assertIn("Pipfile.lock: cannot parse", text)
+        self.assertIn("not a file of this project", text)
+
+    def test_listed_policy_gives_version_and_key_exchange(self):
+        _, scan = self._scan({"main.tf": 'resource "aws_lb_listener" "l" {\n'
+                                         '  ssl_policy = "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"\n}\n'
+                                         'resource "aws_api_gateway_domain_name" "d" {\n  security_policy = "TLS_1_0"\n}\n'})
+        self.assertEqual(self._got(scan), [("tls-policy", "TLS<1.3"), ("tls-policy", "TLS<1.3"),
+                                           ("tls-policy-kex", "ECDH"), ("tls-policy-kex", "HYBRID-KEM")])
+        self.assertEqual(scan["status"], "COMPLETE")
+
+    def test_unlisted_policy_and_unresolvable_reference_are_incomplete(self):
+        _, scan = self._scan({"main.tf": 'resource "aws_lb_listener" "l" {\n  ssl_policy = "ELBSecurityPolicy-Made-Up"\n}\n'
+                                         'resource "aws_lb_listener" "m" {\n  ssl_policy = local.p\n}\n'})
+        self.assertEqual(scan["status"], "INCOMPLETE")
+        self.assertIn("ELBSecurityPolicy-Made-Up", self._reasons(scan))
+        self.assertIn("local.p", self._reasons(scan))
+
+    def test_policy_from_variable_default_and_tfvars(self):
+        tf = ('resource "aws_lb_listener" "l" {\n  ssl_policy = var.pol\n}\n'
+              'variable "pol" {\n  type = string\n  default = "ELBSecurityPolicy-2016-08"\n}\n')
+        _, scan = self._scan({"main.tf": tf})
+        self.assertEqual(self._got(scan), [("tls-policy", "TLS<1.3"), ("tls-policy-kex", "ECDH")])
+        self.assertIn("variable pol", scan["findings"][0]["policy_from"])
+        _, scan = self._scan({"main.tf": tf, "prod.tfvars": 'pol = "ELBSecurityPolicy-TLS13-1-3-PQ-2025-09"\n'})
+        self.assertEqual(scan["status"], "INCOMPLETE")
+        self.assertIn("set to ELBSecurityPolicy-2016-08, ELBSecurityPolicy-TLS13-1-3-PQ-2025-09", self._reasons(scan))
+
+    def test_not_tls_policies_are_ignored(self):
+        _, scan = self._scan({"main.tf": 'resource "google_compute_backend_service" "b" {\n'
+                                         '  security_policy = google_compute_security_policy.armor.id\n}\n'
+                                         'resource "aws_iam_role_policy" "r" {\n  policy_name = "x"\n}\n'
+                                         'resource "aws_ses_configuration_set" "s" {\n  delivery_options {\n'
+                                         '    tls_policy = "Require"\n  }\n}\n'})
+        self.assertEqual(scan["status"], "COMPLETE")
+
+    def test_gcp_policy_reference_and_azure_policy_name(self):
+        _, scan = self._scan({"main.tf": 'resource "google_compute_target_https_proxy" "p" {\n'
+                                         '  ssl_policy = google_compute_ssl_policy.s.id\n}\n'
+                                         'resource "google_compute_ssl_policy" "s" {\n  min_tls_version = "TLS_1_2"\n}\n'
+                                         'resource "azurerm_application_gateway" "g" {\n  ssl_policy {\n'
+                                         '    policy_type = "Predefined"\n    policy_name = "AppGwSslPolicy20220101"\n  }\n}\n'})
+        self.assertEqual(scan["status"], "COMPLETE")
+        self.assertEqual(self._got(scan), [("tf-tls-min", "TLS<1.3"), ("tls-policy", "TLS<1.3"), ("tls-policy-kex", "ECDH")])
+        _, scan = self._scan({"main.tf": 'resource "google_compute_target_https_proxy" "p" {\n'
+                                         '  ssl_policy = google_compute_ssl_policy.elsewhere.id\n}\n'})
+        self.assertEqual(scan["status"], "INCOMPLETE")
+
+    def test_plan_for_policy_key_exchange(self):
+        e, scan = self._scan({"main.tf": 'resource "aws_lb_listener" "l" {\n  ssl_policy = "ELBSecurityPolicy-2016-08"\n}\n'
+                                         'resource "azurerm_application_gateway" "g" {\n  ssl_policy {\n'
+                                         '    policy_name = "AppGwSslPolicy20220101"\n  }\n}\n'})
+        _, plan = e.json("plan", "--repo", e.repo)
+        kex = {p["evidence"].split()[0]: p for p in plan if p["algorithm"] == "ECDH"}
+        self.assertEqual(kex["ssl_policy"]["status"], "needs your approval")
+        self.assertIn("ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09", kex["ssl_policy"]["target"])
+        self.assertEqual(kex["policy_name"]["status"], "blocked")
+        self.assertIn("Azure Application Gateway lists no TLS policy", kex["policy_name"]["why"])
+
+    def test_ingress_covered_by_nginx_configmap(self):
+        ing = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nspec:\n  ingressClassName: nginx\n  tls:\n  - hosts: [a]\n"
+        _, scan = self._scan({"k8s/ing.yaml": ing})
+        self.assertIn("add an ingress-nginx ConfigMap that sets ssl-protocols", self._reasons(scan))
+        _, scan = self._scan({"k8s/ing.yaml": ing, "k8s/cm.yaml": "apiVersion: v1\nkind: ConfigMap\ndata:\n"
+                                                                  "  ssl-protocols: \"TLSv1.2 TLSv1.3\"\n"})
+        self.assertEqual(scan["status"], "COMPLETE")
+
+    def test_traefik_tlsoption(self):
+        _, scan = self._scan({"k8s/all.yaml": "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n"
+                                              "  annotations:\n    kubernetes.io/ingress.class: traefik\nspec:\n"
+                                              "  tls:\n  - secretName: s\n---\n"
+                                              "apiVersion: traefik.io/v1alpha1\nkind: TLSOption\nmetadata:\n  name: default\n"
+                                              "spec:\n  minVersion: VersionTLS12\n  curvePreferences:\n"
+                                              "    - X25519MLKEM768\n    - CurveP256\n"})
+        self.assertEqual(scan["status"], "COMPLETE", scan["incomplete"])
+        self.assertEqual(self._got(scan), [("traefik-curves", "HYBRID-KEM"), ("traefik-tls-version", "TLS<1.3")])
+        members = [f for f in scan["inventory"] if f["pattern"] == "traefik-curves"][0]["members"]
+        self.assertEqual([m["name"] for m in members], ["X25519MLKEM768", "secp256r1"])
+
+    def test_envoy_gateway_policy_and_gateway_class(self):
+        _, scan = self._scan({"gw.yaml": "apiVersion: gateway.networking.k8s.io/v1\nkind: GatewayClass\nmetadata:\n"
+                                         "  name: eg\nspec:\n  controllerName: gateway.envoyproxy.io/gatewayclass-controller\n---\n"
+                                         "apiVersion: gateway.networking.k8s.io/v1\nkind: Gateway\nspec:\n"
+                                         "  gatewayClassName: eg\n  listeners:\n  - protocol: HTTPS\n    tls:\n"
+                                         "      mode: Terminate\n---\n"
+                                         "apiVersion: gateway.envoyproxy.io/v1alpha1\nkind: ClientTrafficPolicy\nspec:\n"
+                                         "  tls:\n    minVersion: \"1.3\"\n    ecdhCurves: [X25519MLKEM768, X25519]\n"})
+        self.assertEqual(scan["status"], "COMPLETE", scan["incomplete"])
+        self.assertEqual(self._got(scan), [("envoy-gw-curves", "HYBRID-KEM"), ("envoy-gw-tls-version", "TLS1.3")])
+
+    def test_alb_annotation_and_default(self):
+        ing = ("apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  annotations:\n%s"
+               "spec:\n  ingressClassName: alb\n  tls:\n  - hosts: [a]\n")
+        _, scan = self._scan({"ing.yaml": ing % "    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-3-PQ-2025-09\n"})
+        self.assertEqual(scan["status"], "COMPLETE", scan["incomplete"])
+        self.assertEqual(self._got(scan), [("tls-policy", "TLS1.3"), ("tls-policy-kex", "HYBRID-KEM")])
+        _, scan = self._scan({"ing.yaml": ing % "    x: y\n"})
+        self.assertIn("ELBSecurityPolicy-2016-08", self._reasons(scan))
+
+    def test_istio_gateway_versions(self):
+        gw = ("apiVersion: networking.istio.io/v1\nkind: Gateway\nspec:\n  servers:\n  - port: {number: 443}\n"
+              "    tls:\n      mode: SIMPLE\n%s")
+        _, scan = self._scan({"gw.yaml": gw % "      minProtocolVersion: TLSV1_3\n"})
+        self.assertEqual(scan["status"], "COMPLETE", scan["incomplete"])
+        self.assertEqual(self._got(scan), [("envoy-istio-tls-version", "TLS1.3")])
+        _, scan = self._scan({"gw.yaml": gw % ""})
+        self.assertIn("minProtocolVersion", self._reasons(scan))
+
+    def test_gke_frontendconfig_to_terraform_policy(self):
+        files = {"ing.yaml": "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  annotations:\n"
+                             "    networking.gke.io/v1beta1.FrontendConfig: fc\nspec:\n  ingressClassName: gce\n"
+                             "  tls:\n  - secretName: s\n---\napiVersion: networking.gke.io/v1beta1\nkind: FrontendConfig\n"
+                             "metadata:\n  name: fc\nspec:\n  sslPolicy: strict\n"}
+        _, scan = self._scan(files)
+        self.assertIn("SSL policy strict is not defined in this project", self._reasons(scan))
+        files["main.tf"] = 'resource "google_compute_ssl_policy" "s" {\n  name = "strict"\n  min_tls_version = "TLS_1_2"\n}\n'
+        _, scan = self._scan(files)
+        self.assertEqual(scan["status"], "COMPLETE", scan["incomplete"])
+
+    def test_check_keeps_a_policy_resolved_through_a_variable(self):
+        e, scan = self._scan({"main.tf": 'resource "aws_lb_listener" "l" {\n  ssl_policy = var.pol\n}\n',
+                              "vars.tf": 'variable "pol" {\n  default = "ELBSecurityPolicy-2016-08"\n}\n'})
+        got = inventory.rescan_files(e.repo, ["main.tf"])
+        self.assertEqual(sorted(f["pattern"] for f in got), ["tls-policy", "tls-policy-kex"])
 
 
 if __name__ == "__main__":

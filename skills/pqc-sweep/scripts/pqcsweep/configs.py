@@ -406,7 +406,49 @@ def scan_ingress_nginx(text):
 
 _TF_TLS = re.compile(r"^[ \t]*(min_tls_version|minimum_tls_version|tls_min_version|min_tls|minimum_protocol_version|"
                      r"tls_minimum_version)\s*=\s*\"([^\"]+)\"", re.M)
-_TF_POLICY = re.compile(r"^[ \t]*(ssl_policy|security_policy|tls_policy|ssl_profile)\s*=\s*\"([^\"]+)\"", re.M)
+_TF_POLICY = re.compile(r"^[ \t]*(ssl_policy|security_policy|tls_policy|ssl_profile|policy_name)\s*=\s*"
+                        r"(?:\"([^\"]+)\"|([^\s\"#{][^\n#]*))", re.M)
+_TF_RESOURCE = re.compile(r"^[ \t]*(resource|data|module|variable|locals|output)\b[ \t]*(?:\"([^\"]*)\")?(?:[ \t]+\"([^\"]*)\")?", re.M)
+# Which policy table a resource's attribute names. Attributes on other
+# resources are looked up in every table (a listed name is unambiguous).
+_TF_POLICY_FAMILY = {"aws_lb_listener": "aws-elb", "aws_alb_listener": "aws-elb",
+                     "aws_api_gateway_domain_name": "aws-apigw", "aws_apigatewayv2_domain_name": "aws-apigw",
+                     "azurerm_application_gateway": "azure-appgw"}
+_GCP_SSL_POLICY_REF = re.compile(r"^google_compute_(?:region_)?ssl_policy\.([\w-]+)\.(?:id|self_link|name)$")
+
+
+def _tf_resource_at(text, pos):
+    last = None
+    for m in _TF_RESOURCE.finditer(text, 0, pos):
+        last = m
+    return last.group(2) or "" if last and last.group(1) in ("resource", "data") else ""
+
+
+def policy(name, family=None):
+    """-> (family, entry) for an exact listed provider policy name, else (None, None)."""
+    tables = rules.load()["tls_policies"]
+    for fam in ([family] if family in tables else [f for f in tables if not f.startswith("_")]):
+        entry = tables[fam]["policies"].get(name)
+        if entry:
+            return fam, entry
+    return None, None
+
+
+def policy_hits(name, line, ev, family=None, via=None):
+    """Findings for a listed provider TLS policy: its lowest TLS version, and
+    whether it offers hybrid ML-KEM key exchange. None for an unlisted name."""
+    fam, entry = policy(name, family)
+    if not entry:
+        return None
+    t = rules.load()["tls_policies"][fam]
+    ranks = [rules.tls_version("TLSv" + v) for v in entry["versions"]]
+    extra = {"policy": name, "provider": t["provider"], "policy_source": t["source"]}
+    if via:
+        extra["policy_from"] = via
+    kex = dict(extra, hybrid_example=t["hybrid_example"])
+    return [("tls-policy", line, rules.tls_rule(min(ranks)), "protocol", ev, _tls_token(min(ranks), max(ranks)), extra),
+            ("tls-policy-kex", line, "HYBRID-KEM" if entry["hybrid"] else "ECDH", "key-establishment", ev, name, kex)]
+
 _TF_KMS = re.compile(r"^[ \t]*(customer_master_key_spec|key_spec|algorithm|key_type)\s*=\s*\"([^\"]+)\"", re.M)
 
 
@@ -453,9 +495,11 @@ def _kms_algo(name):
 
 
 def scan_terraform(text):
-    """-> (hits, unresolved) where unresolved lists named policies whose TLS
-    versions are defined by the provider, not in the repository."""
-    out, unresolved = [], []
+    """-> (hits, unresolved, deferred). unresolved lists named policies this
+    tool cannot resolve; deferred lists (line, evidence, family, reference)
+    for a policy given by a variable or a resource reference, resolved
+    across the project's Terraform files by resolve_terraform."""
+    out, unresolved, deferred = [], [], []
     for m in _TF_TLS.finditer(text):
         r = _tf_tls_rank(m.group(2))
         line, ev = _line(text, m.start()), m.group(0).strip()
@@ -464,12 +508,75 @@ def scan_terraform(text):
         else:
             out.append(("tf-tls-min", line, rules.tls_rule(r), "protocol", ev, _tls_token(r)))
     for m in _TF_POLICY.finditer(text):
-        unresolved.append((_line(text, m.start()), m.group(2)))
+        if _commented(text, m.start()):
+            continue
+        attr, lit, ref = m.group(1), m.group(2), m.group(3)
+        res = _tf_resource_at(text, m.start())
+        if attr == "policy_name" and res != "azurerm_application_gateway":
+            continue  # IAM and other policy names, not TLS
+        if res.startswith("google_") and attr == "security_policy" or res.startswith("aws_ses_"):
+            continue  # Cloud Armor; SES STARTTLS enforcement (Require/Optional)
+        line, ev = _line(text, m.start()), m.group(0).strip()
+        fam = _TF_POLICY_FAMILY.get(res)
+        if lit is not None:
+            hits = policy_hits(lit, line, ev, fam)
+            if hits:
+                out.extend(hits)
+            else:
+                unresolved.append((line, lit))
+        else:
+            deferred.append((line, ev, fam, ref.strip().rstrip(",")))
     for m in _TF_KMS.finditer(text):
         a, u = _kms_algo(m.group(2))
         if a:
             out.append(("tf-kms-key", _line(text, m.start()), a, u, m.group(0).strip(), m.group(2)))
-    return out, unresolved
+    return out, unresolved, deferred
+
+
+def terraform_index(text, index):
+    """Collect variable defaults and Google SSL policy resources from one
+    Terraform file into index = {"vars": {name: value}, "gcp_ssl": set()}."""
+    for m in re.finditer(r"^\s*variable\s+\"([\w-]+)\"\s*\{(.*?)^\}", text, re.M | re.S):
+        d = re.search(r"^\s*default\s*=\s*\"([^\"]*)\"", m.group(2), re.M)
+        if d:
+            index["vars"].setdefault(m.group(1), set()).add(d.group(1))
+    blocks = list(_TF_RESOURCE.finditer(text))
+    for i, m in enumerate(blocks):
+        if m.group(1) == "resource" and m.group(3) and m.group(2) in ("google_compute_ssl_policy", "google_compute_region_ssl_policy"):
+            index["gcp_ssl"].add(m.group(3))
+            body = text[m.end():blocks[i + 1].start() if i + 1 < len(blocks) else len(text)]
+            n = re.search(r"^[ \t]*name[ \t]*=[ \t]*\"([^\"]+)\"", body, re.M)
+            if n:
+                index["gcp_names"].add(n.group(1))
+    return index
+
+
+def tfvars_index(text, index):
+    """Values a .tfvars file gives variables: each one is a value the
+    variable may take, alongside its default."""
+    for m in re.finditer(r"^[ \t]*([\w-]+)[ \t]*=[ \t]*\"([^\"]*)\"", text, re.M):
+        index["vars"].setdefault(m.group(1), set()).add(m.group(2))
+    return index
+
+
+def resolve_terraform(deferred, index):
+    """-> (hits, unresolved_name) for one deferred policy reference."""
+    line, ev, fam, ref = deferred
+    m = _GCP_SSL_POLICY_REF.match(ref)
+    if m:
+        # The policy's own settings (min_tls_version, profile) are read where
+        # it is defined; a policy outside this project is not.
+        return ([], None) if m.group(1) in index["gcp_ssl"] else ([], ref)
+    m = re.match(r"^var\.([\w-]+)$", ref)
+    values = index["vars"].get(m.group(1), set()) if m else set()
+    if len(values) == 1:
+        value = next(iter(values))
+        hits = policy_hits(value, line, ev, fam, via="variable %s (its value in this repository; one set with -var or "
+                                                     "TF_VAR_ is not seen)" % m.group(1))
+        return (hits, None) if hits else ([], value)
+    if len(values) > 1:
+        return [], "%s (set to %s in different places)" % (ref, ", ".join(sorted(values)))
+    return [], ref
 
 
 IPSEC_NAMES = ("ipsec.conf", "swanctl.conf", "strongswan.conf", "ipsec.secrets")
