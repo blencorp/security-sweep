@@ -1,4 +1,4 @@
-"""cipher-sweep check / revert.
+"""pqc-sweep check / revert.
 
 check: since plan --fix, the project may have changed only in the planned
 files; the targeted finding must be gone from them, and no new finding that
@@ -259,7 +259,7 @@ def _restore(repo, d, rec, restored, removed):
             # directory and rename it over the entry: a symlink put in place
             # since planning is replaced, never followed, and no existing file
             # is reused. The plan-time permissions are restored.
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".cipher-sweep-")
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".pqc-sweep-")
             try:
                 with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
                     shutil.copyfileobj(inp, out)

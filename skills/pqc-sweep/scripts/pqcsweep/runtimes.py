@@ -7,7 +7,7 @@ matches the declared one, so every verdict carries that match level. To
 probe the runtime production uses, pass a command such as
 `--node-cmd "docker run --rm node:22.11.0 node"`.
 
-CIPHER_SWEEP_PROBE=<file.json> replaces probing with recorded results (tests)."""
+PQC_SWEEP_PROBE=<file.json> replaces probing with recorded results (tests)."""
 
 import json
 import os
@@ -155,7 +155,7 @@ def probe_openssl(cmd):
 def probe(node_cmd=None, php_cmd=None, openssl_cmd=None):
     """-> {"node": result|None, "php": ..., "openssl": ...}. A result is None
     when the runtime is not available to probe."""
-    fake = os.environ.get("CIPHER_SWEEP_PROBE")
+    fake = os.environ.get("PQC_SWEEP_PROBE")
     if fake:
         with open(fake) as f:
             return json.load(f)

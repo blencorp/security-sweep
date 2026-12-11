@@ -14,7 +14,7 @@ The statement names no algorithm, key size, protocol or deadline. What it does s
 
 > "it is incumbent upon industry and the government to work together to expeditiously upgrade our digital infrastructure and cybersecurity capabilities"
 
-That is why cipher-sweep records every primitive it recognises, approved ones included: when a specific weakness is disclosed, `scan --algorithm <name>` answers "where do we use it".
+That is why pqc-sweep records every primitive it recognises, approved ones included: when a specific weakness is disclosed, `scan --algorithm <name>` answers "where do we use it".
 
 ## Executive Order 14412 (June 22, 2026)
 
@@ -26,7 +26,7 @@ Sec. 4(b)(1), guidance requiring each agency to:
 
 > "transition all HVAs and high impact systems to use PQC for digital signatures by December 31, 2031;"
 
-These apply to federal high value assets and high impact systems, excluding National Security Systems. cipher-sweep shows them as reference dates, never as the project's obligation.
+These apply to federal high value assets and high impact systems, excluding National Security Systems. pqc-sweep shows them as reference dates, never as the project's obligation.
 
 Sec. 5(b)(3): within 270 days, CISA with NIST "shall release public guidance describing the agencies' considered view as to the minimum elements for a cryptographic bill of materials." That guidance was not yet published when this was written, so the inventory does not claim to be a CBOM in any particular format.
 
@@ -62,7 +62,7 @@ Table 3 (post-quantum signatures): ML-DSA [FIPS204], SLH-DSA [FIPS205], LMS/HSS 
 
 Table 6 lists AES-128/192/256 [FIPS197]. Table 7 (AEAD) lists only Ascon-AEAD128 [SP800232]. Table 8 lists SHA-1, SHA-2 and SHA-3 with their security strengths, with note 4: "The SHA-1 hash function is currently deprecated for all remaining technical applications and will be disallowed for use in FIPS-validated cryptographic modules after 2030." Table 8 also lists the SHA-3 family and the XOFs, including "SHAKE128 (assuming large enough output size)" at 128 bits of collision and preimage security; SHAKE128/256 are classed with SHA-3 on that basis. MD5, RIPEMD-160 and BLAKE2 are not in Table 8, so they are classed `not-approved`. That class means "not listed as approved in IR 8547", nothing more.
 
-Sec. 4.2: "agencies are required to support TLS version 1.3 no later than January 2, 2030 [OMB2615]. TLS 1.3 also provides a practical near-term path to quantum-resistant key establishment, including through hybrid key-exchange mechanisms that combine ML-KEM with classical algorithms." cipher-sweep cites OMB M-26-15 only through IR 8547; it has not read the memorandum itself.
+Sec. 4.2: "agencies are required to support TLS version 1.3 no later than January 2, 2030 [OMB2615]. TLS 1.3 also provides a practical near-term path to quantum-resistant key establishment, including through hybrid key-exchange mechanisms that combine ML-KEM with classical algorithms." pqc-sweep cites OMB M-26-15 only through IR 8547; it has not read the memorandum itself.
 
 ## NIST SP 800-131A Rev. 3, initial public draft (October 21, 2024)
 

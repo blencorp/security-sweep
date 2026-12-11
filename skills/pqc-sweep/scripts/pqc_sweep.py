@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cipher-sweep: inventory the cryptography a project uses, then migrate it
+"""pqc-sweep: inventory the cryptography a project uses, then migrate it
 one approved change at a time.
 
   scan   --repo DIR          inventory: findings that need attention, approved uses, libraries, runtimes
@@ -21,19 +21,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from ciphersweep import __version__  # noqa: E402
-from ciphersweep import cli  # noqa: E402
+from pqcsweep import __version__  # noqa: E402
+from pqcsweep import cli  # noqa: E402
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="cipher-sweep", description=__doc__,
+    p = argparse.ArgumentParser(prog="pqc-sweep", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--version", action="version", version="cipher-sweep %s" % __version__)
+    p.add_argument("--version", action="version", version="pqc-sweep %s" % __version__)
     sub = p.add_subparsers(dest="command")
 
     def common(sp):
         sp.add_argument("--repo", default=".", help="project directory (default: .)")
-        sp.add_argument("--out", help="run directory (default: ~/.cipher-sweep/<project>-<hash>)")
+        sp.add_argument("--out", help="run directory (default: ~/.pqc-sweep/<project>-<hash>)")
         sp.add_argument("--json", action="store_true")
 
     s = sub.add_parser("scan", help="inventory the project's cryptography")

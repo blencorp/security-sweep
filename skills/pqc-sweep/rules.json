@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "Classification of cryptographic algorithms for cipher-sweep. Every status below quotes or paraphrases a cited source; see references/sources.md for the quoted text. Nothing here is an obligation for a particular system: EO 14412 deadlines bind federal high value assets and high impact systems.",
+  "about": "Classification of cryptographic algorithms for pqc-sweep. Every status below quotes or paraphrases a cited source; see references/sources.md for the quoted text. Nothing here is an obligation for a particular system: EO 14412 deadlines bind federal high value assets and high impact systems.",
   "sources": {
     "IR8547": {
       "title": "NIST IR 8547, Transition to Post-Quantum Cryptography Standards",

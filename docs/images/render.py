@@ -1,7 +1,7 @@
 """Regenerate the README screenshots from real runs on the test fixtures.
 
 Every image shows the output of a real command, run offline: security-sweep replays
-tests/recordings, and cipher-sweep uses the test suite's recorded runtime probe (node 22.11.0
+tests/recordings, and pqc-sweep uses the test suite's recorded runtime probe (node 22.11.0
 without ML-KEM or ML-DSA). The text is not edited. Long output is cropped ("..." marks a gap),
 lines are wrapped, markdown tables are drawn with aligned columns, code fences and the
 run-directory line (a temporary path) are dropped.
@@ -21,13 +21,13 @@ import textwrap
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.dirname(os.path.abspath(__file__))
 SECURITY = os.path.join(ROOT, "skills", "security-sweep", "scripts", "security_sweep.py")
-CIPHER = os.path.join(ROOT, "skills", "cipher-sweep", "scripts", "cipher_sweep.py")
+PQC = os.path.join(ROOT, "skills", "pqc-sweep", "scripts", "pqc_sweep.py")
 COLS = 100
 LINE = 20  # px, fixed so the window height can be computed
 
 sys.path.insert(0, ROOT)
 from tests import helpers  # noqa: E402
-from tests.test_cipher_sweep import PROBE_NODE22_NO_PQC  # noqa: E402
+from tests.test_pqc_sweep import PROBE_NODE22_NO_PQC  # noqa: E402
 
 
 def chrome():
@@ -197,34 +197,34 @@ def main():
         out = drop_paths(run([SECURITY, "plan", "--repo", "."], trap, env), tmp).replace("```text\n", "").replace("\n```", "")
         render("security-sweep-plan", "security-sweep plan", shot("security_sweep.py plan --repo .", out.strip()))
 
-        # cipher-sweep: the fixture app, with the test suite's recorded runtime probe.
+        # pqc-sweep: the fixture app, with the test suite's recorded runtime probe.
         app = os.path.join(tmp, "app")
-        shutil.copytree(os.path.join(ROOT, "tests", "fixtures", "cipher-sweep", "app"), app)
+        shutil.copytree(os.path.join(ROOT, "tests", "fixtures", "pqc-sweep", "app"), app)
         probe = os.path.join(tmp, "probe.json")
         with open(probe, "w") as f:
             json.dump(PROBE_NODE22_NO_PQC, f)
-        env = dict(os.environ, CIPHER_SWEEP_HOME=os.path.join(tmp, "chome"), CIPHER_SWEEP_PROBE=probe,
-                   CIPHER_SWEEP_NOW="2026-12-03T00:00:00Z")
+        env = dict(os.environ, PQC_SWEEP_HOME=os.path.join(tmp, "chome"), PQC_SWEEP_PROBE=probe,
+                   PQC_SWEEP_NOW="2026-12-03T00:00:00Z")
 
-        out = run([CIPHER, "scan", "--repo", ".", "--algorithm", "SHA-1"], app, env)
+        out = run([PQC, "scan", "--repo", ".", "--algorithm", "SHA-1"], app, env)
         keep = blocks(out, ("# ", "Status:", "Filtered", "## Needs attention", "| ID", "### What NIST", "| Algorithm"))
-        render("cipher-sweep-question", "Where do we use SHA-1?",
-               shot("cipher_sweep.py scan --repo . --algorithm SHA-1", "\n\n".join(keep + ["..."])))
+        render("pqc-sweep-question", "Where do we use SHA-1?",
+               shot("pqc_sweep.py scan --repo . --algorithm SHA-1", "\n\n".join(keep + ["..."])))
 
-        run([CIPHER, "scan", "--repo", "."], app, env)
-        out = drop_paths(run([CIPHER, "plan", "--repo", "."], app, env), tmp)
+        run([PQC, "scan", "--repo", "."], app, env)
+        out = drop_paths(run([PQC, "plan", "--repo", "."], app, env), tmp)
         keep = blocks(out, ("F4:", "F6:", "F8:"))
-        render("cipher-sweep-plan", "cipher-sweep plan",
-               shot("cipher_sweep.py plan --repo .", "...\n\n" + "\n\n...\n\n".join(keep) + "\n\n..."))
+        render("pqc-sweep-plan", "pqc-sweep plan",
+               shot("pqc_sweep.py plan --repo .", "...\n\n" + "\n\n...\n\n".join(keep) + "\n\n..."))
 
-        run([CIPHER, "plan", "--repo", ".", "--fix", "F8", "--approve", "migration"], app, env)
+        run([PQC, "plan", "--repo", ".", "--fix", "F8", "--approve", "migration"], app, env)
         path = os.path.join(app, "src", "tokens.js")
         with open(path) as f:
             code = f.read()
         with open(path, "w") as f:
             f.write(code.replace("createHash('sha1')", "createHash('sha256')", 1))
-        out = drop_paths(run([CIPHER, "check", "F8", "--repo", ".", "--tests", "pass"], app, env), tmp)
-        render("cipher-sweep-check", "cipher-sweep check", shot("cipher_sweep.py check F8 --repo . --tests pass", out.strip()))
+        out = drop_paths(run([PQC, "check", "F8", "--repo", ".", "--tests", "pass"], app, env), tmp)
+        render("pqc-sweep-check", "pqc-sweep check", shot("pqc_sweep.py check F8 --repo . --tests pass", out.strip()))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

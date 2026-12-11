@@ -1,7 +1,7 @@
-"""cipher-sweep: inventory, plan, check and revert against sample projects.
+"""pqc-sweep: inventory, plan, check and revert against sample projects.
 
 Offline and deterministic: runtime probes are replaced with recorded results
-(CIPHER_SWEEP_PROBE), so the tests never depend on the node, php or openssl
+(PQC_SWEEP_PROBE), so the tests never depend on the node, php or openssl
 installed on the machine running them."""
 
 import contextlib
@@ -17,13 +17,13 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPTS = os.path.join(ROOT, "skills", "cipher-sweep", "scripts")
-FIXTURES = os.path.join(ROOT, "tests", "fixtures", "cipher-sweep")
+SCRIPTS = os.path.join(ROOT, "skills", "pqc-sweep", "scripts")
+FIXTURES = os.path.join(ROOT, "tests", "fixtures", "pqc-sweep")
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 
-import cipher_sweep  # noqa: E402
-from ciphersweep import keys, patterns, rules, runtimes  # noqa: E402
+import pqc_sweep  # noqa: E402
+from pqcsweep import keys, patterns, rules, runtimes  # noqa: E402
 
 PROBE_NODE22_NO_PQC = {
     "node": {"runtime": "node", "version": "22.11.0", "openssl": "3.0.15", "local": True, "command": "node",
@@ -43,20 +43,20 @@ class Env:
     """A writable copy of a fixture, a private run home and a recorded probe."""
 
     def __init__(self, fixture, probe=PROBE_NODE22_NO_PQC):
-        self.tmp = tempfile.mkdtemp(prefix="cipher-sweep-test-")
+        self.tmp = tempfile.mkdtemp(prefix="pqc-sweep-test-")
         self.repo = os.path.join(self.tmp, "repo")
         shutil.copytree(os.path.join(FIXTURES, fixture), self.repo)
         probe_path = os.path.join(self.tmp, "probe.json")
         with open(probe_path, "w") as f:
             json.dump(probe, f)
-        self.env = {"CIPHER_SWEEP_HOME": os.path.join(self.tmp, "home"), "CIPHER_SWEEP_PROBE": probe_path,
-                    "CIPHER_SWEEP_NOW": "2026-12-03T00:00:00Z"}
+        self.env = {"PQC_SWEEP_HOME": os.path.join(self.tmp, "home"), "PQC_SWEEP_PROBE": probe_path,
+                    "PQC_SWEEP_NOW": "2026-12-03T00:00:00Z"}
 
     def run(self, *argv):
         out = io.StringIO()
         err = io.StringIO()
         with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cipher_sweep.main(list(argv))
+            code = pqc_sweep.main(list(argv))
         return code, out.getvalue() + err.getvalue()
 
     def json(self, *argv):
@@ -169,7 +169,7 @@ class InventoryTest(unittest.TestCase):
 
     def test_unknown_filter_name_is_never_read_as_not_used(self):
         code, out = self.e.run("scan", "--repo", self.e.repo, "--algorithm", "whirlpool3")
-        self.assertIn("'whirlpool3' is not a name cipher-sweep recognises", out)
+        self.assertIn("'whirlpool3' is not a name pqc-sweep recognises", out)
         _, out = self.e.run("scan", "--repo", self.e.repo, "--algorithm", "Kyber")
         self.assertIn("'Kyber': no use found in what was scanned", out)
 
@@ -479,7 +479,7 @@ class ReviewARound1Test(unittest.TestCase):
                                    "-----END RSA PRIVATE KEY-----`;\n" % body})
         fid, code, out = self._approve_first(e, "SHA-1")
         self.assertIn("private key material", out)
-        for root, _, files in os.walk(e.env["CIPHER_SWEEP_HOME"]):
+        for root, _, files in os.walk(e.env["PQC_SWEEP_HOME"]):
             for name in files:
                 with open(os.path.join(root, name), "rb") as f:
                     self.assertNotIn(body.encode(), f.read(), os.path.join(root, name))
@@ -580,7 +580,7 @@ class ReviewARound2Test(unittest.TestCase):
         with open(os.path.join(e.repo, "keep.txt"), "w") as f:
             f.write("KEEP")
         fid, _, _ = self._approve_first(e, "SHA-1")
-        os.symlink(outside, os.path.join(e.repo, "a.js.cipher-sweep-restore"))
+        os.symlink(outside, os.path.join(e.repo, "a.js.pqc-sweep-restore"))
         e.edit("a.js", "'sha1'", "'sha256'")
         e.run("revert", fid, "--repo", e.repo)
         with open(outside) as f:
@@ -588,7 +588,7 @@ class ReviewARound2Test(unittest.TestCase):
         self.assertFalse(os.path.islink(os.path.join(e.repo, "a.js")))
         with open(os.path.join(e.repo, "a.js")) as f:
             self.assertIn("'sha1'", f.read())
-        self.assertFalse([n for n in os.listdir(e.repo) if n.startswith(".cipher-sweep-")])
+        self.assertFalse([n for n in os.listdir(e.repo) if n.startswith(".pqc-sweep-")])
 
     def test_revert_keeps_file_permissions(self):
         e = self._project({"a.js": "crypto.createHash('sha1');\n"})
@@ -636,7 +636,7 @@ class ReviewARound2Test(unittest.TestCase):
         code, out = e2.run("plan", "--repo", e2.repo, "--fix", fid, "--approve", "migration", "--allow-file", "secret.p12")
         self.assertIn("key-store", out)
         for env in (e, e2):
-            for root, _, files in os.walk(env.env["CIPHER_SWEEP_HOME"]):
+            for root, _, files in os.walk(env.env["PQC_SWEEP_HOME"]):
                 for name in files:
                     with open(os.path.join(root, name), "rb") as f:
                         self.assertNotIn(body.encode(), f.read())
@@ -724,7 +724,7 @@ class ReviewARound3Test(unittest.TestCase):
         _, out = e2.run("plan", "--repo", e2.repo, "--fix", fid, "--approve", "migration", "--allow-file", "b.txt")
         self.assertIn("binary", out)
         for env in (e, e2):
-            for root, _, files in os.walk(env.env["CIPHER_SWEEP_HOME"]):
+            for root, _, files in os.walk(env.env["PQC_SWEEP_HOME"]):
                 for name in files:
                     with open(os.path.join(root, name), "rb") as f:
                         self.assertNotIn(body.encode(), f.read())
@@ -746,7 +746,7 @@ class ReviewARound4Test(unittest.TestCase):
     SECRET = "U1lOVEhFVElDX1NFQ1JFVF9LRVlfQlFURVNfMDAwMDA"
 
     def _assert_not_stored(self, e):
-        for root, _, files in os.walk(e.env["CIPHER_SWEEP_HOME"]):
+        for root, _, files in os.walk(e.env["PQC_SWEEP_HOME"]):
             for name in files:
                 with open(os.path.join(root, name), "rb") as f:
                     self.assertNotIn(self.SECRET.encode(), f.read())
@@ -927,7 +927,7 @@ class ReviewBRound1Test(unittest.TestCase):
         self.assertFalse(runtimes.declared(tmp, ["package.json"])["node"][0]["pinned"])
 
     def test_sha1_signed_certificate_is_disallowed(self):
-        from ciphersweep import inventory
+        from pqcsweep import inventory
         f = inventory._finding("c.crt", 1, "certificate", "cert-signature-hash", "SHA-1", "signature", "x", "SHA-1")
         self.assertEqual(f["class"], "disallowed")
 
@@ -978,7 +978,7 @@ class ReviewBRound2Test(unittest.TestCase):
         self.assertTrue(S(self, {"a.js": "crypto.createCipheriv('aes-256-gcm', k, iv);\n"}, "GCM")["inventory"])
         self.assertTrue(S(self, {"a.js": "crypto.createHash('sha256');\n"}, "SHA-2")["inventory"])
         self.assertTrue(S(self, {"a.js": "crypto.createSign('RSA-SHA1');\n"}, "SHA-1")["findings"])
-        from ciphersweep import facets
+        from pqcsweep import facets
         f = {"algorithm": "ML-DSA", "usage": "signature", "token": "ML-DSA", "sig_algo": "ML-DSA"}
         self.assertNotIn("DSA", facets.of_finding(f))
 
@@ -1141,7 +1141,7 @@ class UnitTest(unittest.TestCase):
         self.assertEqual([h[2] for h in patterns.scan_text(src, "js")[0]], ["MD5"])
 
     def test_apache_protocol_arithmetic(self):
-        from ciphersweep import configs
+        from pqcsweep import configs
         hits = configs.scan_text("SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1 -TLSv1.2\n")
         self.assertEqual(hits[0][2], "TLS1.3")
         hits = configs.scan_text("SSLProtocol all -SSLv3\n")
@@ -1214,7 +1214,7 @@ class CodeReviewTest(unittest.TestCase):
         e.run("plan", "--repo", e.repo, "--fix", fid, "--approve", "migration")
         e.edit("a.js", "createHash('md5')", "createHash('sha256')")
         self.assertEqual(e.run("check", fid, "--repo", e.repo, "--tests", "pass")[0], 0)
-        e.env["CIPHER_SWEEP_NOW"] = "2026-12-03T00:00:01Z"
+        e.env["PQC_SWEEP_NOW"] = "2026-12-03T00:00:01Z"
         _, scan = e.json("scan", "--repo", e.repo)
         self.assertEqual(scan["findings"][0]["id"], fid)
         _, report = e.run("report", "--repo", e.repo)
@@ -1224,11 +1224,11 @@ class CodeReviewTest(unittest.TestCase):
 
 class SharedCodeTest(unittest.TestCase):
     def test_lockfile_parser_matches_security_sweep(self):
-        """cipher-sweep is installed on its own, so it carries a copy of the
+        """pqc-sweep is installed on its own, so it carries a copy of the
         lockfile parser. The copies must not drift."""
         for name in ("lockfiles.py", "miniyaml.py"):
             a = os.path.join(ROOT, "skills", "security-sweep", "scripts", "sweep", name)
-            b = os.path.join(SCRIPTS, "ciphersweep", name)
+            b = os.path.join(SCRIPTS, "pqcsweep", name)
             self.assertTrue(filecmp.cmp(a, b, shallow=False), "%s differs between the two skills" % name)
 
     def test_rules_json_is_consistent(self):
@@ -1241,10 +1241,10 @@ class SharedCodeTest(unittest.TestCase):
             self.assertIn(usage, r["migrations"])
 
     def test_script_runs_as_a_program(self):
-        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "cipher_sweep.py"), "--version"],
+        r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "pqc_sweep.py"), "--version"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(r.returncode, 0)
-        self.assertIn(b"cipher-sweep", r.stdout)
+        self.assertIn(b"pqc-sweep", r.stdout)
 
 
 if __name__ == "__main__":

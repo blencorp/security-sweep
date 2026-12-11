@@ -1,9 +1,9 @@
 ---
-name: cipher-sweep
+name: pqc-sweep
 description: Inventory the cryptography a codebase uses (quantum-vulnerable RSA, ECDSA, EdDSA, ECDH and DH, plus SHA-1, MD5, 3DES, ECB and TLS below 1.3) in JavaScript/TypeScript and PHP code, web server TLS config, certificates and keys, then migrate the uses the user chooses one approved change at a time. Use when asked about post-quantum (PQC) readiness or migration, a cryptographic inventory or CBOM, EO 14412, NIST IR 8547, a cryptography advisory, or "where do we use RSA / SHA-1 / X". Not for CVEs in dependencies (use security-sweep).
 ---
 
-# cipher-sweep
+# pqc-sweep
 
 Find every place the project uses cryptography, say what NIST says about each, and migrate only what the user picks, one change at a time, proving nothing else changed. If a migration can't be done within these rules, stop and say what would need to change.
 
@@ -26,7 +26,7 @@ Find every place the project uses cryptography, say what NIST says about each, a
 
 ## Setup
 
-`SWEEP` below means `python3 <skill-dir>/scripts/cipher_sweep.py`, where `<skill-dir>` is the directory containing this file. Python 3.9+ only; no network. Use the same absolute project path as `--repo` every time. Output goes to `~/.cipher-sweep/`, never into the project.
+`SWEEP` below means `python3 <skill-dir>/scripts/pqc_sweep.py`, where `<skill-dir>` is the directory containing this file. Python 3.9+ only; no network. Use the same absolute project path as `--repo` every time. Output goes to `~/.pqc-sweep/`, never into the project.
 
 ## Workflow
 

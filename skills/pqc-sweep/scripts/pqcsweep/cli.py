@@ -1,4 +1,4 @@
-"""Command implementations behind cipher_sweep.py."""
+"""Command implementations behind pqc_sweep.py."""
 
 import json
 import os
@@ -7,7 +7,7 @@ import sys
 
 from . import fix, inventory, plan, report, state
 
-SCRIPT = "cipher_sweep.py"
+SCRIPT = "pqc_sweep.py"
 
 
 def _print(text):

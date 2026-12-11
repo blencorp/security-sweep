@@ -27,11 +27,11 @@ def _where(x):
 
 def scan_markdown(scan):
     name = os.path.basename(scan["repo"].rstrip("/"))
-    out = ["# cipher-sweep inventory: %s" % name, "", _status_line(scan), ""]
+    out = ["# pqc-sweep inventory: %s" % name, "", _status_line(scan), ""]
     if scan.get("filter"):
         out += ["Filtered to: %s" % ", ".join(scan["filter"]), ""]
         for t in scan.get("filter_unknown") or []:
-            out += ["**'%s' is not a name cipher-sweep recognises.** No result for it means nothing: check the spelling "
+            out += ["**'%s' is not a name pqc-sweep recognises.** No result for it means nothing: check the spelling "
                     "or search the code by hand." % t, ""]
         for t in scan.get("filter_absent") or []:
             out += ["'%s': no use found in what was scanned. See 'Not covered' for what the scan cannot see." % t, ""]
@@ -130,7 +130,7 @@ def plan_markdown(plans):
 
 
 def final_markdown(scan, fixes):
-    out = ["# cipher-sweep report: %s" % os.path.basename(scan["repo"].rstrip("/")), "", _status_line(scan), ""]
+    out = ["# pqc-sweep report: %s" % os.path.basename(scan["repo"].rstrip("/")), "", _status_line(scan), ""]
     records = {(rec["plan"]["id"], rec["plan"]["key"]): (rec, res) for _, rec, res in fixes}
     current = {(x["id"], x["key"]) for x in scan["findings"]}
     # IDs are renumbered by every scan. A record belongs to a finding of this

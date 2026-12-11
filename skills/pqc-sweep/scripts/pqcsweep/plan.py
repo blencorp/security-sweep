@@ -1,4 +1,4 @@
-"""cipher-sweep plan: what migrating each finding would take.
+"""pqc-sweep plan: what migrating each finding would take.
 
 Every migration changes behaviour that other code, stored data or other
 parties may depend on, so nothing is 'ready to apply': a finding is either
@@ -50,7 +50,7 @@ def _safe_rel(repo, rel):
     for part in rel.split("/"):
         cur = os.path.join(cur, part)
         if os.path.islink(cur):
-            raise ValueError("%s is or passes through a symlink; cipher-sweep will not plan changes through it" % rel)
+            raise ValueError("%s is or passes through a symlink; pqc-sweep will not plan changes through it" % rel)
     return rel
 
 
@@ -124,7 +124,7 @@ def plan_one(f, scan, usage=None):
     if f["source"] in KEY_SOURCES:
         p["status"] = "inventory only"
         if f["source"] == "private-key":
-            p["why"] = ("A private key is committed to the repository. cipher-sweep never reads, moves or rotates key "
+            p["why"] = ("A private key is committed to the repository. pqc-sweep never reads, moves or rotates key "
                         "material: remove it from the repository and rotate it through your key management.")
         else:
             p["why"] = ("Certificates and keys are replaced through your PKI or key management, not by editing this "
@@ -175,7 +175,7 @@ def plan_one(f, scan, usage=None):
         p["why"] = "Changes behaviour other code, stored data or other parties may rely on (see compatibility)."
     else:
         p["status"] = "blocked"
-        p["why"] = ready["detail"] + (". Upgrading the runtime or adding a library is a separate change; cipher-sweep "
+        p["why"] = ready["detail"] + (". Upgrading the runtime or adding a library is a separate change; pqc-sweep "
                                       "does not add dependencies." if ready["state"] == "missing" else "")
     return p
 
@@ -210,7 +210,7 @@ def prepare(repo, run_dir, scan, fid, usage=None, approve=False, allow_files=())
     keyed = [(x, r) for x, r in keyed if r]
     if keyed:
         p["status"] = "blocked"
-        p["why"] = ("%s. cipher-sweep never copies key material or binary files, and revert needs a copy of every planned "
+        p["why"] = ("%s. pqc-sweep never copies key material or binary files, and revert needs a copy of every planned "
                     "file. Move any key out of the file first (and rotate it), then plan again."
                     % "; ".join("%s %s" % (x, r) for x, r in keyed))
         return p, None

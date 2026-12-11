@@ -1,4 +1,4 @@
-"""cipher-sweep scan: inventory the cryptography a project uses.
+"""pqc-sweep scan: inventory the cryptography a project uses.
 
 Sources: JavaScript/TypeScript and PHP code, web server TLS configuration,
 PEM/SSH key and certificate files, and cryptography libraries in lockfiles. Every
@@ -31,7 +31,7 @@ BLIND_SPOTS = (
 
 
 def _now():
-    fixed = os.environ.get("CIPHER_SWEEP_NOW")
+    fixed = os.environ.get("PQC_SWEEP_NOW")
     if fixed:
         return fixed
     return datetime.datetime.fromtimestamp(time.time(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -265,7 +265,7 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=()):
         f["id"] = "I%d" % i
 
     return {
-        "tool": "cipher-sweep", "version": __version__, "repo": repo, "generated_at": _now(),
+        "tool": "pqc-sweep", "version": __version__, "repo": repo, "generated_at": _now(),
         "status": "INCOMPLETE" if incomplete else "COMPLETE", "incomplete": incomplete,
         "coverage": {"scanned": scanned, "not_scanned": not_scanned, "skipped": skipped, "excluded": list(exclude)},
         "findings": attention, "inventory": inventory, "dependencies": deps,
