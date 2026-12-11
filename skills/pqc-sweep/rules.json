@@ -741,320 +741,92 @@
     }
   },
   "tls_policies": {
-    "_about": "Named provider TLS policies, exact names only, from the provider pages in sources. hybrid: the provider says the policy offers hybrid ML-KEM key exchange. An unlisted name is unrecognised.",
+    "_about": "Named provider TLS policies. AWS names encode the policy: the minimum TLS version is in the name, and the provider says a policy with PQ in its name offers hybrid ML-KEM key exchange. names lists exceptions and providers without such a scheme as [lowest, highest] TLS version. A name matching neither is unrecognised.",
     "aws-elb": {
       "provider": "AWS Elastic Load Balancing",
       "source": "AWS-ELB-POLICIES",
       "hybrid_example": "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09",
-      "policies": {
-        "ELBSecurityPolicy-TLS13-1-3-2021-06": {
-          "versions": [
-            "1.3"
-          ],
-          "hybrid": false
+      "hybrid_marker": "-PQ-",
+      "patterns": [
+        {
+          "match": "^ELBSecurityPolicy-TLS13-1-([0-3])-[A-Za-z0-9-]+$",
+          "highest": "1.3"
         },
-        "ELBSecurityPolicy-TLS13-1-3-PQ-2025-09": {
-          "versions": [
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS13-1-2-2021-06": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-2-PQ-2025-09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Res-2021-06": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Ext2-2021-06": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Ext2-PQ-2025-09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Ext1-2021-06": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Ext1-PQ-2025-09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS13-1-1-2021-06": {
-          "versions": [
-            "1.1",
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-0-2021-06": {
-          "versions": [
-            "1.0",
-            "1.1",
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-0-PQ-2025-09": {
-          "versions": [
-            "1.0",
-            "1.1",
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS-1-2-Ext-2018-06": {
-          "versions": [
-            "1.2"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS-1-2-2017-01": {
-          "versions": [
-            "1.2"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS-1-1-2017-01": {
-          "versions": [
-            "1.1",
-            "1.2"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-2016-08": {
-          "versions": [
-            "1.0",
-            "1.1",
-            "1.2"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-2015-05": {
-          "versions": [
-            "1.0",
-            "1.1",
-            "1.2"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-3-FIPS-2023-04": {
-          "versions": [
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-3-FIPS-PQ-2025-09": {
-          "versions": [
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS13-1-2-FIPS-2023-04": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-2-FIPS-PQ-2025-09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Res-FIPS-2023-04": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Res-FIPS-PQ-2025-09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Ext2-FIPS-2023-04": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "ELBSecurityPolicy-TLS13-1-2-Ext2-FIPS-PQ-2025-09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
+        {
+          "match": "^ELBSecurityPolicy-TLS-1-([12])-[A-Za-z0-9-]+$",
+          "highest": "1.2"
         }
+      ],
+      "names": {
+        "ELBSecurityPolicy-2016-08": [
+          "1.0",
+          "1.2"
+        ],
+        "ELBSecurityPolicy-2015-05": [
+          "1.0",
+          "1.2"
+        ]
       }
     },
     "aws-apigw": {
       "provider": "Amazon API Gateway",
       "source": "AWS-APIGW-POLICIES",
       "hybrid_example": "SecurityPolicy_TLS13_1_2_PQ_2025_09",
-      "policies": {
-        "SecurityPolicy_TLS13_1_3_2025_09": {
-          "versions": [
-            "1.3"
-          ],
-          "hybrid": false
+      "hybrid_marker": "_PQ_",
+      "patterns": [
+        {
+          "match": "^SecurityPolicy_TLS13_1_([0-3])_[A-Za-z0-9_]+$",
+          "highest": "1.3"
         },
-        "SecurityPolicy_TLS13_1_3_FIPS_2025_09": {
-          "versions": [
-            "1.3"
-          ],
-          "hybrid": false
+        {
+          "match": "^SecurityPolicy_TLS13_\\d{4}_EDGE$",
+          "lowest": "1.3",
+          "highest": "1.3"
         },
-        "SecurityPolicy_TLS13_1_2_FIPS_PFS_PQ_2025_09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "SecurityPolicy_TLS13_1_2_PQ_2025_09": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": true
-        },
-        "SecurityPolicy_TLS13_1_2_2021_06": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "TLS_1_2": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "TLS_1_0": {
-          "versions": [
-            "1.0",
-            "1.1",
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "SecurityPolicy_TLS13_2025_EDGE": {
-          "versions": [
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "SecurityPolicy_TLS12_PFS_2025_EDGE": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "SecurityPolicy_TLS12_2018_EDGE": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
+        {
+          "match": "^SecurityPolicy_TLS12_[A-Za-z0-9_]+_EDGE$",
+          "lowest": "1.2",
+          "highest": "1.3"
         }
+      ],
+      "names": {
+        "TLS_1_0": [
+          "1.0",
+          "1.3"
+        ],
+        "TLS_1_2": [
+          "1.2",
+          "1.3"
+        ]
       }
     },
     "azure-appgw": {
       "provider": "Azure Application Gateway",
       "source": "AZURE-APPGW-POLICIES",
       "hybrid_example": null,
-      "policies": {
-        "AppGwSslPolicy20150501": {
-          "versions": [
-            "1.0",
-            "1.1",
-            "1.2"
-          ],
-          "hybrid": false
-        },
-        "AppGwSslPolicy20170401": {
-          "versions": [
-            "1.1",
-            "1.2"
-          ],
-          "hybrid": false
-        },
-        "AppGwSslPolicy20170401S": {
-          "versions": [
-            "1.2"
-          ],
-          "hybrid": false
-        },
-        "AppGwSslPolicy20220101": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        },
-        "AppGwSslPolicy20220101S": {
-          "versions": [
-            "1.2",
-            "1.3"
-          ],
-          "hybrid": false
-        }
+      "hybrid_marker": null,
+      "patterns": [],
+      "names": {
+        "AppGwSslPolicy20150501": [
+          "1.0",
+          "1.2"
+        ],
+        "AppGwSslPolicy20170401": [
+          "1.1",
+          "1.2"
+        ],
+        "AppGwSslPolicy20170401S": [
+          "1.2",
+          "1.2"
+        ],
+        "AppGwSslPolicy20220101": [
+          "1.2",
+          "1.3"
+        ],
+        "AppGwSslPolicy20220101S": [
+          "1.2",
+          "1.3"
+        ]
       }
     }
   }

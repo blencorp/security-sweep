@@ -268,14 +268,9 @@ def _seven(hit):
     return hit if len(hit) == 7 else tuple(hit) + ({},)
 
 
-def _new_project():
-    return {"k8s_objects": [], "k8s": {"controllers": set(), "frontendconfigs": {}, "classes": {}},
-            "tf_deferred": [], "tf_index": {"vars": {}, "gcp_ssl": set(), "gcp_names": set()}}
-
-
-def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved, project):
+def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved):
     """HAProxy, Envoy, Kubernetes and Terraform TLS settings, and KMS key specs.
-    project collects what the cross-file pass in scan_files needs."""
+    unresolved collects (file, line, reason) for settings whose values are unknown."""
     hits = []
     if is_haproxy:
         hits += configs.scan_haproxy(text)
@@ -285,19 +280,14 @@ def _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved, project):
         if configs.is_ingress_nginx(text):
             hits += configs.scan_ingress_nginx(text)
         if ext != ".json" and re.search(r"^kind[ \t]*:", text, re.M):
-            k_hits, objects, settings = k8s.scan(text)
+            k_hits, uncovered = k8s.scan(text)
             hits += k_hits
-            project["k8s_objects"].extend(dict(o, file=rel) for o in objects)
-            for k in ("controllers",):
-                project["k8s"][k] |= settings[k]
-            for k in ("frontendconfigs", "classes"):
-                project["k8s"][k].update(settings[k])
+            unresolved.extend((rel, line, reason) for line, reason in uncovered)
     if is_tf:
-        tf, names, deferred = configs.scan_terraform(text)
+        tf, names = configs.scan_terraform(text)
         hits += tf
-        unresolved.extend((rel, line, name) for line, name in names)
-        project["tf_deferred"].extend((rel, d) for d in deferred)
-        configs.terraform_index(text, project["tf_index"])
+        unresolved.extend((rel, line, "TLS policy \"%s\" is not one pqc-sweep recognises, or is set by an expression it "
+                                      "does not follow: its versions and groups are unknown" % name) for line, name in names)
     return hits
 
 
@@ -305,7 +295,6 @@ def scan_files(source, files):
     """The per-file part of a scan, over any source of files (the working
     tree, or a git revision for `scan --base`)."""
     findings, warnings, signing_items, unresolved = [], [], [], []
-    project = _new_project()
     scanned = {"js": 0, "php": 0, "py": 0, "config": 0, "keys": 0}
     not_scanned, skipped = {}, []
     for rel in files:
@@ -362,8 +351,7 @@ def scan_files(source, files):
             hits = configs.scan_caddy(text) if is_caddy else configs.scan_text(text)
             for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
                 findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
-        for pid, line, algo, usage, ev, tok, extra in map(_seven, _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved,
-                                                                                 project)):
+        for pid, line, algo, usage, ev, tok, extra in map(_seven, _other_configs(rel, ext, text, is_haproxy, is_tf, unresolved)):
             findings.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok,
                                      **extra))
         if is_ssh:
@@ -376,26 +364,8 @@ def scan_files(source, files):
                 scanned["keys"] += 1
                 findings.extend(_key_findings(rel, items))
 
-    # Cross-file: Terraform variables and policy references, and which
-    # Kubernetes controllers have their TLS settings in the project.
-    for rel in files:
-        if rel.lower().endswith((".tfvars",)) and not source.islink(rel) and source.isfile(rel):
-            text, _ = source.read(rel)
-            if text is not None:
-                configs.tfvars_index(text, project["tf_index"])
-    for rel, d in project["tf_deferred"]:
-        hits, name = configs.resolve_terraform(d, project["tf_index"])
-        for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
-            findings.append(_finding(rel, line, "config", pid, algo, usage, ev, tok, **extra))
-        if name:
-            unresolved.append((rel, d[0], name))
-    for o in project["k8s_objects"]:
-        for line, reason in k8s.uncovered([o], project["k8s"], project["tf_index"]["gcp_names"]):
-            skipped.append({"path": "%s:%d" % (o["file"], line), "reason": reason})
-    for rel, line, name in unresolved:
-        skipped.append({"path": "%s:%d" % (rel, line),
-                        "reason": "TLS policy \"%s\" is not a policy pqc-sweep lists, or is not set in this project: its "
-                                  "versions and groups are unknown" % name})
+    for rel, line, reason in unresolved:
+        skipped.append({"path": "%s:%d" % (rel, line), "reason": reason})
     return findings, warnings, signing_items, scanned, not_scanned, skipped
 
 
@@ -451,24 +421,10 @@ def run(repo, node_cmd=None, php_cmd=None, openssl_cmd=None, exclude=(), ssh_cmd
     }
 
 
-def _tf_index(repo):
-    """Terraform variables and Google SSL policies across the project, so a
-    rescan of one file resolves its references the way the scan did."""
-    index = _new_project()["tf_index"]
-    for rel in snapshot.project_files(repo):
-        low = rel.lower()
-        if low.endswith((".tf", ".tfvars")) and not os.path.islink(os.path.join(repo, rel)):
-            text, _ = _read(os.path.join(repo, rel))
-            if text is not None:
-                (configs.terraform_index if low.endswith(".tf") else configs.tfvars_index)(text, index)
-    return index
-
-
 def rescan_files(repo, rels, with_warnings=False):
     """Findings (attention and inventory) in just these files, for check.
     With with_warnings, also returns why a file could not be fully read."""
     out, warnings = [], []
-    index = None
     for rel in rels:
         path = os.path.join(repo, rel)
         if not os.path.isfile(path):
@@ -494,12 +450,7 @@ def rescan_files(repo, rels, with_warnings=False):
             for pid, line, algo, usage, ev, tok, extra in configs.scan_ssh(text, configs.is_ssh_server_config(rel)):
                 out.append(_finding(rel, line, "ssh-config", pid, algo, usage, ev, tok, **extra))
         ext = os.path.splitext(rel.lower())[1]
-        project = _new_project()
-        hits = _other_configs(rel, ext, text, configs.is_haproxy(rel), ext == ".tf", [], project)
-        if project["tf_deferred"]:
-            index = index or _tf_index(repo)
-            for _, d in project["tf_deferred"]:
-                hits += configs.resolve_terraform(d, index)[0]
+        hits = _other_configs(rel, ext, text, configs.is_haproxy(rel), ext == ".tf", [])
         for pid, line, algo, usage, ev, tok, extra in map(_seven, hits):
             out.append(_finding(rel, line, "kms-config" if pid == "tf-kms-key" else "config", pid, algo, usage, ev, tok,
                                 **extra))

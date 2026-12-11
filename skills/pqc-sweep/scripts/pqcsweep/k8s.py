@@ -1,11 +1,8 @@
-"""Kubernetes TLS settings: the controller resources that set TLS versions
-and groups (Traefik TLSOption, Envoy Gateway ClientTrafficPolicy, Istio
-Gateway, AWS Load Balancer Controller annotations, GKE FrontendConfig), and
-the Ingress and Gateway objects that terminate TLS through them.
-
-An Ingress or Gateway sets no TLS versions itself: they come from its
-controller. It counts as covered when the project holds that controller's
-TLS settings; otherwise it is listed as not covered, saying what to add.
+"""Kubernetes TLS settings: Traefik TLSOption, Envoy Gateway
+ClientTrafficPolicy, Istio Gateway and AWS Load Balancer Controller
+ssl-policy annotations are read. An Ingress or Gateway that terminates TLS
+without setting its versions itself is listed as not covered: they come from
+its controller, and which controller settings apply is not worked out.
 """
 
 import re
@@ -15,10 +12,6 @@ from . import configs, rules
 _DOC_SPLIT = re.compile(r"^---[ \t]*$", re.M)
 _TOP = r"^%s[ \t]*:[ \t]*['\"]?([^'\"\s#]+)"
 
-# Controller names in IngressClass.spec.controller / GatewayClass.spec.controllerName.
-_CONTROLLERS = {"k8s.io/ingress-nginx": "nginx", "traefik.io/ingress-controller": "traefik",
-                "ingress.k8s.aws/alb": "alb", "gateway.envoyproxy.io/gatewayclass-controller": "envoy-gateway",
-                "istio.io/gateway-controller": "istio"}
 # Traefik takes Go's crypto/tls curve names.
 _GO_CURVES = {"curvep256": "secp256r1", "curvep384": "secp384r1", "curvep521": "secp521r1"}
 
@@ -118,103 +111,37 @@ def _curves(pid, doc, off, text, key, rename=None):
     return configs._group_hits(pid, text, _At(ev, off + at), spec, r"\s+")
 
 
+_NOT_HERE = ("TLS versions and groups are set by its controller, not here. pqc-sweep reads ingress-nginx ConfigMaps, "
+             "Traefik TLSOptions and Envoy Gateway ClientTrafficPolicies where the project has them, but does not work "
+             "out which one applies to this object")
+
+
 def scan(text):
-    """-> (hits, objects, settings) for one YAML file.
-    objects: TLS-terminating Ingress/Gateway objects, as dicts.
-    settings: what this file holds that covers a controller:
-      {"controllers": set(), "frontendconfigs": {name: sslPolicy}, "classes": {name: controller}}"""
-    hits, objects = [], []
-    settings = {"controllers": set(), "frontendconfigs": {}, "classes": {}}
+    """-> (hits, uncovered) for one YAML file. uncovered lists (line, reason)
+    for each Ingress or Gateway that terminates TLS without setting its TLS
+    versions itself (an ALB ssl-policy annotation, or an Istio Gateway's
+    minProtocolVersion)."""
+    hits, uncovered = [], []
     text = text.replace("\r\n", "\n")  # a CRLF file: '---' and block lists must still be seen; line numbers are unchanged
     for off, doc in documents(text):
         kind, api = _top(doc, "kind") or "", _top(doc, "apiVersion") or ""
+        line = configs._line(text, off)
         for m in _ALB_POLICY.finditer(doc):
-            line, ev = configs._line(text, off + m.start()), m.group(0).strip()
-            got = configs.policy_hits(m.group(2), line, ev, "aws-elb")
-            hits.extend(got or [("tls-policy", line, "unrecognized:" + m.group(2), "protocol", ev, m.group(2))])
+            at, ev = configs._line(text, off + m.start()), m.group(0).strip()
+            got = configs.policy_hits(m.group(2), at, ev, "aws-elb")
+            hits.extend(got or [("tls-policy", at, "unrecognized:" + m.group(2), "protocol", ev, m.group(2))])
         if kind == "TLSOption" and "traefik" in api:
-            got = _versions("traefik-tls-version", doc, off, text, "minVersion", "maxVersion")
-            hits += got + _curves("traefik-curves", doc, off, text, "curvePreferences", _GO_CURVES)
-            if got:
-                settings["controllers"].add("traefik")
+            hits += _versions("traefik-tls-version", doc, off, text, "minVersion", "maxVersion")
+            hits += _curves("traefik-curves", doc, off, text, "curvePreferences", _GO_CURVES)
         elif kind == "ClientTrafficPolicy" and "envoyproxy" in api:
-            got = _versions("envoy-gw-tls-version", doc, off, text, "minVersion", "maxVersion")
-            hits += got + _curves("envoy-gw-curves", doc, off, text, "ecdhCurves")
-            if got:
-                settings["controllers"].add("envoy-gateway")
+            hits += _versions("envoy-gw-tls-version", doc, off, text, "minVersion", "maxVersion")
+            hits += _curves("envoy-gw-curves", doc, off, text, "ecdhCurves")
         elif kind == "Gateway" and "istio.io" in api and "gateway.networking.k8s.io" not in api:
             got = _versions("envoy-istio-tls-version", doc, off, text, "minProtocolVersion", "maxProtocolVersion")
             hits += got
-            if re.search(r"^[ \t]*(?:-[ \t]*)?tls\s*:", doc, re.M) and \
+            if not got and re.search(r"^[ \t]*(?:-[ \t]*)?tls\s*:", doc, re.M) and \
                     re.search(r"^[ \t]*(?:-[ \t]*)?mode\s*:\s*(SIMPLE|MUTUAL)\b", doc, re.M):
-                objects.append({"line": configs._line(text, off), "kind": "Istio Gateway", "controller": "istio-gateway",
-                                "covered": bool(got)})
-        elif kind == "FrontendConfig":
-            name, _ = _field(doc, "name")
-            pol, _ = _field(doc, "sslPolicy")
-            if name and pol:
-                settings["frontendconfigs"][name] = pol
-        elif kind in ("IngressClass", "GatewayClass"):
-            name, _ = _field(doc, "name")
-            ctl, _ = _field(doc, "controller" if kind == "IngressClass" else "controllerName")
-            if name and ctl:
-                settings["classes"][name] = _CONTROLLERS.get(ctl, ctl)
-        elif kind == "ConfigMap" and configs.is_ingress_nginx(doc) and "ssl-protocols" in doc:
-            settings["controllers"].add("nginx")
-        if kind in ("Ingress", "Gateway") and "istio.io" not in api and configs.is_k8s_tls_manifest(doc):
-            cls = _field(doc, "ingressClassName" if kind == "Ingress" else "gatewayClassName")[0] or \
-                _field(doc, "kubernetes.io/ingress.class")[0]
-            objects.append({"line": configs._line(text, off), "kind": kind, "class": cls,
-                            "alb_policy": bool(_ALB_POLICY.search(doc)),
-                            "frontendconfig": _field(doc, "networking.gke.io/v1beta1.FrontendConfig")[0]})
-    return hits, objects, settings
-
-
-def _guess(cls):
-    c = (cls or "").lower()
-    for word, ctl in (("nginx", "nginx"), ("traefik", "traefik"), ("alb", "alb"), ("gce", "gce"),
-                      ("envoy", "envoy-gateway"), ("istio", "istio")):
-        if word in c:
-            return ctl
-    return None
-
-
-_NEEDS = {
-    "nginx": "an ingress-nginx ConfigMap that sets ssl-protocols",
-    "traefik": "a Traefik TLSOption",
-    "envoy-gateway": "an Envoy Gateway ClientTrafficPolicy that sets tls.minVersion",
-    "alb": "the alb.ingress.kubernetes.io/ssl-policy annotation (the controller's documented default is "
-           "ELBSecurityPolicy-2016-08, which allows TLS 1.0)",
-    "istio": "the Istio mesh TLS settings, which pqc-sweep does not read",
-    "istio-gateway": "minProtocolVersion on its TLS servers",
-}
-
-
-def uncovered(objects, settings, gcp_policy_names):
-    """-> [(line, reason)] for objects whose controller's TLS settings are
-    not in the project. settings is the union over the project's files."""
-    out = []
-    for o in objects:
-        if o.get("controller") == "istio-gateway":
-            if not o["covered"]:
-                out.append((o["line"], "Istio Gateway TLS: versions not set here; add " + _NEEDS["istio-gateway"]))
-            continue
-        ctl = settings["classes"].get(o["class"]) or _guess(o["class"])
-        if o["alb_policy"] and ctl in (None, "alb"):
-            continue
-        if ctl == "gce" or o.get("frontendconfig"):
-            pol = settings["frontendconfigs"].get(o.get("frontendconfig") or "")
-            if pol and pol in gcp_policy_names:
-                continue
-            why = ("its FrontendConfig's SSL policy %s is not defined in this project" % pol if pol else
-                   "add a FrontendConfig with sslPolicy, and the google_compute_ssl_policy it names")
-            out.append((o["line"], "Kubernetes %s (GKE): TLS versions are set in a Google Cloud SSL policy; %s" % (o["kind"], why)))
-            continue
-        if ctl in settings["controllers"]:
-            continue
-        what = "Kubernetes %s%s" % (o["kind"], " (class %s)" % o["class"] if o["class"] else "")
-        if ctl in _NEEDS:
-            out.append((o["line"], "%s: TLS versions and groups are set in the controller; add %s" % (what, _NEEDS[ctl])))
-        else:
-            out.append((o["line"], "%s: TLS versions and groups are set in a controller pqc-sweep cannot identify" % what))
-    return out
+                uncovered.append((line, "Istio Gateway: TLS versions are not set on its servers (minProtocolVersion)"))
+        elif kind in ("Ingress", "Gateway") and configs.is_k8s_tls_manifest(doc) and not _ALB_POLICY.search(doc):
+            uncovered.append((line, "Kubernetes %s: %s" % (kind, _NOT_HERE)))
+    return hits, uncovered

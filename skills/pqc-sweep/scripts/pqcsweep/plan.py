@@ -199,8 +199,6 @@ def plan_one(f, scan, usage=None):
         p["target"] = "remove %s from %s, changing nothing else on the line" % (f["member"], f["keyword"])
     if f["pattern"] == "tls-policy-kex":
         p["target"] = "%s, such as %s" % (mig["target"], f["hybrid_example"])
-        if f.get("policy_from"):
-            p["note"] = "The policy name comes from %s; change it there." % f["policy_from"]
     rt = _runtime_for(f)
     ready = _readiness(rt, cap, scan["runtimes"]["declared"], scan["runtimes"]["probes"])
     p["readiness"] = ready

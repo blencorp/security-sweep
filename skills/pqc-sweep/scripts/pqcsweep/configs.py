@@ -414,7 +414,6 @@ _TF_RESOURCE = re.compile(r"^[ \t]*(resource|data|module|variable|locals|output)
 _TF_POLICY_FAMILY = {"aws_lb_listener": "aws-elb", "aws_alb_listener": "aws-elb",
                      "aws_api_gateway_domain_name": "aws-apigw", "aws_apigatewayv2_domain_name": "aws-apigw",
                      "azurerm_application_gateway": "azure-appgw"}
-_GCP_SSL_POLICY_REF = re.compile(r"^google_compute_(?:region_)?ssl_policy\.([\w-]+)\.(?:id|self_link|name)$")
 
 
 def _tf_resource_at(text, pos):
@@ -425,29 +424,37 @@ def _tf_resource_at(text, pos):
 
 
 def policy(name, family=None):
-    """-> (family, entry) for an exact listed provider policy name, else (None, None)."""
+    """-> (family, lowest, highest, hybrid) for a provider TLS policy name
+    that a listed exception or the provider's naming scheme describes, else
+    None. Versions are '1.0'..'1.3'."""
     tables = rules.load()["tls_policies"]
     for fam in ([family] if family in tables else [f for f in tables if not f.startswith("_")]):
-        entry = tables[fam]["policies"].get(name)
-        if entry:
-            return fam, entry
-    return None, None
+        t = tables[fam]
+        hybrid = bool(t["hybrid_marker"]) and t["hybrid_marker"] in name
+        if name in t["names"]:
+            lo, hi = t["names"][name]
+            return fam, lo, hi, hybrid
+        for pat in t["patterns"]:
+            m = re.match(pat["match"], name)
+            if m:
+                return fam, pat.get("lowest") or "1.%s" % m.group(1), pat["highest"], hybrid
+    return None
 
 
-def policy_hits(name, line, ev, family=None, via=None):
-    """Findings for a listed provider TLS policy: its lowest TLS version, and
-    whether it offers hybrid ML-KEM key exchange. None for an unlisted name."""
-    fam, entry = policy(name, family)
-    if not entry:
+def policy_hits(name, line, ev, family=None):
+    """Findings for a provider TLS policy: its lowest TLS version, and whether
+    it offers hybrid ML-KEM key exchange. None for an unrecognised name."""
+    got = policy(name, family)
+    if not got:
         return None
+    fam, lo, hi, hybrid = got
     t = rules.load()["tls_policies"][fam]
-    ranks = [rules.tls_version("TLSv" + v) for v in entry["versions"]]
+    lo_r, hi_r = rules.tls_version("TLSv" + lo), rules.tls_version("TLSv" + hi)
     extra = {"policy": name, "provider": t["provider"], "policy_source": t["source"]}
-    if via:
-        extra["policy_from"] = via
     kex = dict(extra, hybrid_example=t["hybrid_example"])
-    return [("tls-policy", line, rules.tls_rule(min(ranks)), "protocol", ev, _tls_token(min(ranks), max(ranks)), extra),
-            ("tls-policy-kex", line, "HYBRID-KEM" if entry["hybrid"] else "ECDH", "key-establishment", ev, name, kex)]
+    return [("tls-policy", line, rules.tls_rule(lo_r), "protocol", ev, _tls_token(lo_r, hi_r), extra),
+            ("tls-policy-kex", line, "HYBRID-KEM" if hybrid else "ECDH", "key-establishment", ev, name, kex)]
+
 
 _TF_KMS = re.compile(r"^[ \t]*(customer_master_key_spec|key_spec|algorithm|key_type)\s*=\s*\"([^\"]+)\"", re.M)
 
@@ -495,11 +502,10 @@ def _kms_algo(name):
 
 
 def scan_terraform(text):
-    """-> (hits, unresolved, deferred). unresolved lists named policies this
-    tool cannot resolve; deferred lists (line, evidence, family, reference)
-    for a policy given by a variable or a resource reference, resolved
-    across the project's Terraform files by resolve_terraform."""
-    out, unresolved, deferred = [], [], []
+    """-> (hits, unresolved). unresolved lists (line, name) for policies whose
+    TLS versions are unknown here: a name pqc-sweep does not recognise, or an
+    expression (a variable or reference), which is not followed."""
+    out, unresolved = [], []
     for m in _TF_TLS.finditer(text):
         r = _tf_tls_rank(m.group(2))
         line, ev = _line(text, m.start()), m.group(0).strip()
@@ -525,58 +531,12 @@ def scan_terraform(text):
             else:
                 unresolved.append((line, lit))
         elif ref.strip().rstrip(",") != "null":
-            deferred.append((line, ev, fam, ref.strip().rstrip(",")))
+            unresolved.append((line, ref.strip().rstrip(",")))
     for m in _TF_KMS.finditer(text):
         a, u = _kms_algo(m.group(2))
         if a:
             out.append(("tf-kms-key", _line(text, m.start()), a, u, m.group(0).strip(), m.group(2)))
-    return out, unresolved, deferred
-
-
-def terraform_index(text, index):
-    """Collect variable defaults and Google SSL policy resources from one
-    Terraform file into index = {"vars": {name: value}, "gcp_ssl": set()}."""
-    for m in re.finditer(r"^\s*variable\s+\"([\w-]+)\"\s*\{(.*?)^\}", text, re.M | re.S):
-        d = re.search(r"^\s*default\s*=\s*\"([^\"]*)\"", m.group(2), re.M)
-        if d:
-            index["vars"].setdefault(m.group(1), set()).add(d.group(1))
-    blocks = list(_TF_RESOURCE.finditer(text))
-    for i, m in enumerate(blocks):
-        if m.group(1) == "resource" and m.group(3) and m.group(2) in ("google_compute_ssl_policy", "google_compute_region_ssl_policy"):
-            index["gcp_ssl"].add(m.group(3))
-            body = text[m.end():blocks[i + 1].start() if i + 1 < len(blocks) else len(text)]
-            n = re.search(r"^[ \t]*name[ \t]*=[ \t]*\"([^\"]+)\"", body, re.M)
-            if n:
-                index["gcp_names"].add(n.group(1))
-    return index
-
-
-def tfvars_index(text, index):
-    """Values a .tfvars file gives variables: each one is a value the
-    variable may take, alongside its default."""
-    for m in re.finditer(r"^[ \t]*([\w-]+)[ \t]*=[ \t]*\"([^\"]*)\"", text, re.M):
-        index["vars"].setdefault(m.group(1), set()).add(m.group(2))
-    return index
-
-
-def resolve_terraform(deferred, index):
-    """-> (hits, unresolved_name) for one deferred policy reference."""
-    line, ev, fam, ref = deferred
-    m = _GCP_SSL_POLICY_REF.match(ref)
-    if m:
-        # The policy's own settings (min_tls_version, profile) are read where
-        # it is defined; a policy outside this project is not.
-        return ([], None) if m.group(1) in index["gcp_ssl"] else ([], ref)
-    m = re.match(r"^var\.([\w-]+)$", ref)
-    values = index["vars"].get(m.group(1), set()) if m else set()
-    if len(values) == 1:
-        value = next(iter(values))
-        hits = policy_hits(value, line, ev, fam, via="variable %s (its value in this repository; one set with -var or "
-                                                     "TF_VAR_ is not seen)" % m.group(1))
-        return (hits, None) if hits else ([], value)
-    if len(values) > 1:
-        return [], "%s (set to %s in different places)" % (ref, ", ".join(sorted(values)))
-    return [], ref
+    return out, unresolved
 
 
 IPSEC_NAMES = ("ipsec.conf", "swanctl.conf", "strongswan.conf", "ipsec.secrets")
